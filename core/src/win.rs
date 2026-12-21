@@ -3490,7 +3490,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "GetFileType" | "CharUpperW" | "CharLowerW" | "GetOpenFileNameW" | "GetSaveFileNameW"
         | "GetOpenFileNameA" | "GetSaveFileNameA" | "SHBrowseForFolderW" | "LockResource"
         | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState" | "MessageBoxIndirectW"
-        | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "CharNextW" | "InterlockedIncrement"
+        | "ShellExecuteExW" | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "CharNextW" | "InterlockedIncrement"
         | "InterlockedDecrement" | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
         | "GetSystemTimeAsFileTime" | "SetEvent" | "ResetEvent" | "UnmapViewOfFile"
         | "IsValidCodePage" | "GetTimeZoneInformation" | "RegisterWindowMessageW" => 1,
@@ -3554,7 +3554,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "RegSetValueW" | "MapViewOfFile" | "CoCreateInstance" | "GetDiskFreeSpaceW"
         | "ImageList_Create" => 5,
         // 6 argumentów
-        "MoveWindow" | "LoadImageW" | "ShellExecuteW" | "ShellExecuteA" | "RegQueryValueExW" | "RegSetValueExW"
+        "MoveWindow" | "LoadImageW" | "ShellExecuteW" | "RegQueryValueExW" | "RegSetValueExW"
         | "RegQueryValueExA" | "RegSetValueExA" | "CreateFileMappingW" | "CreateFileMappingA"
         | "CreateThread" | "CreateDIBSection" | "PatBlt" | "MultiByteToWideChar"
         | "CompareStringW" | "LCMapStringW" | "SearchPathW" | "TrackPopupMenuEx"
