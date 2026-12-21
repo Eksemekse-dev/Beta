@@ -1,9 +1,31 @@
 //! Loader plików PE32+ ARM64 oraz odczyt zasobów (dialogi, menu, napisy, bitmapy, ikony, akceleratory).
 
-use crate::mem::{Mem, BASE};
+use crate::mem::{Mem, BASE, BASE32};
 
 pub const IMPORT_BASE: u64 = 0xffff_0000_0000_0000;
+pub const IMPORT_BASE32: u64 = 0x7000_0000;
 const MAX_IMAGE: usize = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    Arm64,
+    X64,
+    X86,
+}
+
+impl Arch {
+    pub fn is_64(self) -> bool {
+        !matches!(self, Arch::X86)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::Arm64 => "ARM64",
+            Arch::X64 => "x86-64",
+            Arch::X86 => "x86 (32-bit)",
+        }
+    }
+}
 
 pub const RT_CURSOR: u32 = 1;
 pub const RT_BITMAP: u32 = 2;
@@ -18,10 +40,15 @@ pub const RT_GROUP_ICON: u32 = 14;
 pub const RT_VERSION: u32 = 16;
 
 pub struct Image {
+    pub arch: Arch,
+    pub load_base: u64,
+    pub import_base: u64,
     pub entry: u64,
     pub size: u64,
-    /// (dll, funkcja); indeks odpowiada adresowi `IMPORT_BASE + 4 * indeks`.
+    /// (dll, funkcja); indeks odpowiada adresowi `import_base + 4 * indeks`.
     pub imports: Vec<(String, String)>,
+    /// Adresy slotów IAT odpowiadające wpisom w `imports`.
+    pub iat_slots: Vec<u64>,
     pub resources: u64,
 }
 
@@ -237,7 +264,8 @@ fn cstr(m: &mut Mem, mut a: u64) -> String {
 }
 
 pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
-    load_at(file, m, BASE)
+    let base = if m.base != 0 { m.base } else { BASE };
+    load_at(file, m, base)
 }
 
 pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String> {
@@ -245,81 +273,132 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
     let pe = le32(file, 0x3c)? as usize;
     if le32(file, pe)? != 0x4550 { return Err("brak nagłówka PE".into()); }
     let machine = le16(file, pe + 4)?;
-    if machine != 0xaa64 {
-        let arch = machine_name(machine);
-        let hint = match machine {
-            0x014c => " To plik 32-bitowy x86 — wiele instalatorów nawet dla aplikacji ARM64 używa launchera x86. Pobierz pełny plik ARM64 lub archiwum .zip/.7z.",
-            0x8664 => " To plik 64-bitowy x86-64 (Intel/AMD), nie ARM64.",
-            0xa641 => " To hybrydowy plik ARM64EC, jeszcze nieobsługiwany.",
-            _ => "",
-        };
-        return Err(format!("obsługiwane są tylko programy ARM64 (ten ma typ {machine:#06x}: {arch}).{hint}"));
-    }
+    let arch = match machine {
+        0xaa64 => Arch::Arm64,
+        0x8664 => Arch::X64,
+        0x014c => Arch::X86,
+        _ => {
+            let name = machine_name(machine);
+            let hint = match machine {
+                0xa641 => " To hybrydowy plik ARM64EC, jeszcze nieobsługiwany.",
+                _ => "",
+            };
+            return Err(format!("obsługiwane są tylko programy ARM64, x86-64 i x86 (ten ma typ {machine:#06x}: {name}).{hint}"));
+        }
+    };
     let nsec = le16(file, pe + 6)? as usize;
     let opt = pe + 24;
     let sec = opt + le16(file, pe + 20)? as usize;
-    if le16(file, opt)? != 0x20b { return Err("to nie jest PE32+".into()); }
+    let magic = le16(file, opt)?;
+    let is_64 = arch.is_64();
+    if is_64 && magic != 0x20b { return Err("oczekiwano PE32+ (64-bit)".into()); }
+    if !is_64 && magic != 0x10b { return Err("oczekiwano PE32 (32-bit)".into()); }
     let size = le32(file, opt + 56)? as usize;
     let headers = le32(file, opt + 60)? as usize;
     if size > MAX_IMAGE || headers > size { return Err("obraz programu jest za duży".into()); }
-    m.write_bytes(load_base, &file[..headers.min(file.len())]);
+    let eff_base = if !is_64 && load_base > 0xffff_ffff { BASE32 } else { load_base };
+    let import_base = if is_64 { IMPORT_BASE } else { IMPORT_BASE32 };
+    m.write_bytes(eff_base, &file[..headers.min(file.len())]);
     for s in 0..nsec {
         let h = sec + 40 * s;
         let va = le32(file, h + 12)? as usize;
         let raw_size = le32(file, h + 16)? as usize;
         let raw = le32(file, h + 20)? as usize;
+        if raw_size == 0 { continue; }
         let data = file.get(raw..raw.saturating_add(raw_size)).ok_or("sekcja poza plikiem")?;
         if va.saturating_add(raw_size) > MAX_IMAGE { return Err("sekcja poza obrazem".into()); }
-        m.write_bytes(load_base + va as u64, data);
+        m.write_bytes(eff_base + va as u64, data);
     }
-    let image_base = le32(file, opt + 24)? as u64 | ((le32(file, opt + 28)? as u64) << 32);
-    let dir = |n: usize| -> Result<(u64, u64), String> {
-        Ok((le32(file, opt + 112 + 8 * n)? as u64, le32(file, opt + 116 + 8 * n)? as u64))
+    let image_base = if is_64 {
+        le32(file, opt + 24)? as u64 | ((le32(file, opt + 28)? as u64) << 32)
+    } else {
+        le32(file, opt + 28)? as u64
     };
-    if image_base != load_base {
+    let dd_off = if is_64 { 112 } else { 96 };
+    let num_rvas = le32(file, opt + if is_64 { 108 } else { 92 }).unwrap_or(16) as usize;
+    let dir = |n: usize| -> Result<(u64, u64), String> {
+        if n >= num_rvas { return Ok((0, 0)); }
+        Ok((le32(file, opt + dd_off + 8 * n)? as u64, le32(file, opt + dd_off + 8 * n + 4)? as u64))
+    };
+    if image_base != eff_base {
         let (rva, len) = dir(5)?;
-        if len == 0 { return Err("program bez relokacji pod nietypowym adresem".into()); }
-        let delta = load_base.wrapping_sub(image_base);
-        let mut off = 0;
-        while off + 8 <= len {
-            let page = m.u32(load_base + rva + off) as u64;
-            let block = m.u32(load_base + rva + off + 4) as u64;
-            if block < 8 { break; }
-            for k in 0..(block - 8) / 2 {
-                let e = m.u16(load_base + rva + off + 8 + 2 * k);
-                if e >> 12 == 10 {
-                    let a = load_base + page + (e & 0xfff) as u64;
-                    let v = m.u64(a);
-                    m.w64(a, v.wrapping_add(delta));
-                }
+        if len == 0 {
+            if is_64 {
+                return Err("program bez relokacji pod nietypowym adresem".into());
             }
-            off += block;
+            // Wiele starych plików x86 nie ma relokacji, bo zakłada bazę 0x00400000.
+        } else {
+            let delta = eff_base.wrapping_sub(image_base);
+            let mut off = 0;
+            while off + 8 <= len {
+                let page = m.u32(eff_base + rva + off) as u64;
+                let block = m.u32(eff_base + rva + off + 4) as u64;
+                if block < 8 { break; }
+                for k in 0..(block - 8) / 2 {
+                    let e = m.u16(eff_base + rva + off + 8 + 2 * k);
+                    let typ = e >> 12;
+                    let a = eff_base + page + (e & 0xfff) as u64;
+                    if typ == 10 && is_64 {
+                        let v = m.u64(a);
+                        m.w64(a, v.wrapping_add(delta));
+                    } else if typ == 3 && !is_64 {
+                        let v = m.u32(a);
+                        m.w32(a, v.wrapping_add(delta as u32));
+                    }
+                }
+                off += block;
+            }
         }
     }
     let mut imports = Vec::new();
+    let mut iat_slots = Vec::new();
     let (rva, len) = dir(1)?;
-    let mut d = load_base + rva;
+    let mut d = eff_base + rva;
     while len != 0 {
         let (lookup, name, iat) = (m.u32(d) as u64, m.u32(d + 12) as u64, m.u32(d + 16) as u64);
         if name == 0 || imports.len() > 8192 { break; }
-        let dll = cstr(m, load_base + name).to_ascii_lowercase();
+        let dll = cstr(m, eff_base + name).to_ascii_lowercase();
         let table = if lookup != 0 { lookup } else { iat };
         for k in 0..8192u64 {
-            let t = m.u64(load_base + table + 8 * k);
-            if t == 0 { break; }
-            let f = if t >> 63 == 1 { format!("#{}", t & 0xffff) } else { cstr(m, load_base + (t & 0x7fff_ffff) + 2) };
-            m.w64(load_base + iat + 8 * k, IMPORT_BASE + 4 * imports.len() as u64);
-            imports.push((dll.clone(), f));
+            if is_64 {
+                let t = m.u64(eff_base + table + 8 * k);
+                if t == 0 { break; }
+                let f = if t >> 63 == 1 {
+                    format!("#{}", t & 0xffff)
+                } else {
+                    cstr(m, eff_base + (t & 0x7fff_ffff) + 2)
+                };
+                let slot = eff_base + iat + 8 * k;
+                m.w64(slot, import_base + 4 * imports.len() as u64);
+                iat_slots.push(slot);
+                imports.push((dll.clone(), f));
+            } else {
+                let t = m.u32(eff_base + table + 4 * k);
+                if t == 0 { break; }
+                let f = if t >> 31 == 1 {
+                    format!("#{}", t & 0xffff)
+                } else {
+                    cstr(m, eff_base + (t & 0x7fff_ffff) as u64 + 2)
+                };
+                let slot = eff_base + iat + 4 * k;
+                m.w32(slot, (import_base + 4 * imports.len() as u64) as u32);
+                iat_slots.push(slot);
+                imports.push((dll.clone(), f));
+            }
         }
         d += 20;
     }
     let (res, _) = dir(2)?;
     if m.fault.is_some() { return Err("uszkodzony plik PE".into()); }
     Ok(Image {
-        entry: load_base + le32(file, opt + 16)? as u64,
+        arch,
+        load_base: eff_base,
+        import_base,
+        entry: eff_base + le32(file, opt + 16)? as u64,
         size: size as u64,
         imports,
-        resources: if res == 0 { 0 } else { load_base + res },
+        iat_slots,
+        resources: if res == 0 { 0 } else { eff_base + res },
     })
 }
 
@@ -377,7 +456,7 @@ pub fn resource_ex(
     let rva = m.u32(leaf) as u64;
     let len = m.u32(leaf + 4);
     if rva == 0 || len > MAX_IMAGE as u32 { return None; }
-    Some((BASE + rva, len))
+    Some((m.base + rva, len))
 }
 
 /// Zwraca listę wszystkich identyfikatorów zasobów danego typu.

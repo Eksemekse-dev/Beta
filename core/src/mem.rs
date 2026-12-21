@@ -6,7 +6,10 @@ pub const SIZE: usize = 256 << 20;
 
 pub const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
 
+pub const BASE32: u64 = 0x0040_0000;
+
 pub struct Mem {
+    pub base: u64,
     data: Vec<u8>,
     kuser: [u8; 4096],
     /// Pierwszy błędny adres (sprawdzany po każdej instrukcji).
@@ -15,6 +18,10 @@ pub struct Mem {
 
 impl Mem {
     pub fn new() -> Self {
+        Self::new_at(BASE)
+    }
+
+    pub fn new_at(base: u64) -> Self {
         let mut kuser = [0u8; 4096];
         // NtMajorVersion = 10, NtMinorVersion = 0, NtBuildNumber = 19045
         kuser[0x26c..0x270].copy_from_slice(&10u32.to_le_bytes());
@@ -27,7 +34,7 @@ impl Mem {
         // ActiveProcessorCount = 4
         kuser[0x3c0..0x3c4].copy_from_slice(&4u32.to_le_bytes());
         // zapas: JIT sprawdza tylko adres początkowy dostępu (do 16 bajtów)
-        Mem { data: vec![0; SIZE + 64], kuser, fault: None }
+        Mem { base, data: vec![0; SIZE + 64], kuser, fault: None }
     }
 
     /// Adres bloku pamięci w procesie (dla JIT).
@@ -36,8 +43,8 @@ impl Mem {
     }
 
     fn off(&mut self, addr: u64, len: usize) -> Option<usize> {
-        let o = addr.wrapping_sub(BASE);
-        if addr >= BASE && o <= (SIZE - len.min(SIZE)) as u64 && len <= SIZE {
+        let o = addr.wrapping_sub(self.base);
+        if addr >= self.base && o <= (SIZE - len.min(SIZE)) as u64 && len <= SIZE {
             Some(o as usize)
         } else {
             self.fault.get_or_insert(addr);
@@ -92,6 +99,8 @@ impl Mem {
         }
     }
 
+    pub fn u8(&mut self, a: u64) -> u8 { self.read(a, 1) as u8 }
+    pub fn w8(&mut self, a: u64, v: u8) { self.write(a, 1, v as u128) }
     pub fn u16(&mut self, a: u64) -> u16 { self.read(a, 2) as u16 }
     pub fn u32(&mut self, a: u64) -> u32 { self.read(a, 4) as u32 }
     pub fn u64(&mut self, a: u64) -> u64 { self.read(a, 8) as u64 }

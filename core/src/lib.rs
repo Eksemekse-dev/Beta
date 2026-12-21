@@ -10,6 +10,7 @@ pub mod pe;
 pub mod ui;
 pub mod user32;
 pub mod win;
+pub mod x86;
 
 use std::path::PathBuf;
 
