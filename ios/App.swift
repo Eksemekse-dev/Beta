@@ -951,57 +951,121 @@ struct Desktop: View {
     }
 }
 
+enum WinLiteArchitecture: String, CaseIterable, Identifiable {
+    case x64 = "x64"
+    case arm64 = "ARM64"
+    var id: String { rawValue }
+    var machine: UInt16 { self == .x64 ? 0x8664 : 0xAA64 }
+}
+
 struct ContentView: View {
     @StateObject private var session = Session()
     @State private var importing = false
-    @State private var program: URL?
+    @State private var selectedTab = 0
+    @State private var selectedArchitecture: WinLiteArchitecture = .arm64
+    @State private var architectureError: String?
+    @State private var installedPrograms: [URL] = []
 
     private var bundled: [URL] { Bundle.main.urls(forResourcesWithExtension: "exe", subdirectory: nil) ?? [] }
 
     var body: some View {
         Group {
-            if let exe = program {
-                Desktop(session: session, program: exe) { program = nil }
+            if let exe = activeProgram {
+                Desktop(session: session, program: exe) {
+                    activeProgram = nil
+                    refreshPrograms()
+                }
             } else {
                 launcher
             }
         }
         .onAppear {
             session.refreshInstalled()
+            refreshPrograms()
             if Session.env("WINLITE_AUTO") == "1", let exe = bundled.first { open(exe) }
+        }
+        .alert("Niezgodna architektura", isPresented: Binding(
+            get: { architectureError != nil },
+            set: { if !$0 { architectureError = nil } }
+        )) {
+            Button("OK", role: .cancel) { architectureError = nil }
+        } message: {
+            Text(architectureError ?? "")
         }
     }
 
+    @State private var activeProgram: URL?
+
     private func open(_ exe: URL) {
-        program = exe
+        activeProgram = exe
         session.start(exe)
     }
 
-    private var launcher: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("WinLite").font(.largeTitle.bold())
-            if let fm = session.installed7Zip {
-                Button("Uruchom 7-Zip") { open(fm) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(session.running)
+    private func refreshPrograms() {
+        let roots = [
+            Session.drive.appendingPathComponent("Program Files"),
+            Session.drive.appendingPathComponent("Program Files (x86)")
+        ]
+        var found: [URL] = []
+        for root in roots where FileManager.default.fileExists(atPath: root.path) {
+            if let enumerator = FileManager.default.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) {
+                for case let url as URL in enumerator {
+                    if url.pathExtension.lowercased() == "exe" {
+                        found.append(url)
+                    }
+                }
             }
-            ForEach(bundled, id: \.self) { exe in
-                Button("Zainstaluj 7-Zip") { open(exe) }
-                    .buttonStyle(.bordered)
-                    .disabled(session.running)
-            }
-            Button("Wybierz plik .exe (ARM64)…") { importing = true }
-                .disabled(session.running)
-            Toggle("JIT", isOn: $session.useJit)
-                .disabled(!Session.jitAvailable)
-            Text(Session.jitAvailable
-                 ? "Na iOS 26 włączony debugger może nie wystarczyć. Jeśli aplikacja się zamyka, wyłącz JIT."
-                 : "JIT niedostępny: włącz go dla WinLite (np. w StikDebug) i wróć tutaj. Działa interpreter.")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-            Spacer()
         }
-        .padding()
+        installedPrograms = found.sorted {
+            $0.lastPathComponent.localizedCaseInsensitiveCompare($1.lastPathComponent) == .orderedAscending
+        }
+    }
+
+    private func peMachine(_ url: URL) -> UInt16? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              data.count >= 64 else { return nil }
+        let offset = Int(data[0x3c]) | (Int(data[0x3d]) << 8) |
+                     (Int(data[0x3e]) << 16) | (Int(data[0x3f]) << 24)
+        guard offset >= 0, offset + 6 <= data.count,
+              data[offset] == 0x50, data[offset + 1] == 0x45,
+              data[offset + 2] == 0, data[offset + 3] == 0 else { return nil }
+        return UInt16(data[offset + 4]) | (UInt16(data[offset + 5]) << 8)
+    }
+
+    private var filteredPrograms: [URL] {
+        installedPrograms.filter { peMachine($0) == selectedArchitecture.machine }
+    }
+
+    private var launcher: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("WinLite").font(.largeTitle.bold())
+                Spacer()
+                Toggle("JIT", isOn: $session.useJit)
+                    .labelsHidden()
+                    .disabled(!Session.jitAvailable)
+                Text("JIT").font(.caption)
+            }
+            .padding(.horizontal)
+            .padding(.top, 12)
+
+            Picker("Sekcja", selection: $selectedTab) {
+                Text("Instalacje").tag(0)
+                Text("Programy").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding()
+
+            if selectedTab == 0 {
+                installationsTab
+            } else {
+                programsTab
+            }
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
             guard case .success(let url) = result else { return }
             let access = url.startAccessingSecurityScopedResource()
@@ -1009,10 +1073,108 @@ struct ContentView: View {
             let copy = Session.documents.appendingPathComponent(url.lastPathComponent)
             if copy.path != url.path {
                 try? FileManager.default.removeItem(at: copy)
-                try? FileManager.default.copyItem(at: url, to: copy)
+                do {
+                    try FileManager.default.copyItem(at: url, to: copy)
+                } catch {
+                    architectureError = "Nie udało się skopiować pliku: \\(error.localizedDescription)"
+                    return
+                }
+            }
+            guard peMachine(copy) == selectedArchitecture.machine else {
+                let actual = peMachine(copy).map { String(format: "0x%04X", $0) } ?? "nieznana"
+                architectureError = "Wybrano \\(selectedArchitecture.rawValue), ale plik ma architekturę \\(actual). Wybierz pasujący plik EXE."
+                return
             }
             open(copy)
         }
+    }
+
+    private var installationsTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Wybierz architekturę instalatora").font(.headline)
+            Picker("Architektura", selection: $selectedArchitecture) {
+                ForEach(WinLiteArchitecture.allCases) { arch in
+                    Text(arch.rawValue).tag(arch)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Text("Wybierz instalator EXE w tej architekturze. WinLite sprawdzi nagłówek PE przed uruchomieniem.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+
+            Button {
+                importing = true
+            } label: {
+                Label("Wybierz instalator .exe", systemImage: "plus.app")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(session.running)
+
+            ForEach(bundled, id: \\.self) { exe in
+                Button {
+                    if peMachine(exe) == selectedArchitecture.machine {
+                        open(exe)
+                    } else {
+                        architectureError = "Dołączony plik nie pasuje do wybranej architektury."
+                    }
+                } label: {
+                    Label(exe.deletingPathExtension().lastPathComponent, systemImage: "shippingbox")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.bordered)
+                .disabled(session.running)
+            }
+            Spacer()
+        }
+        .padding()
+    }
+
+    private var programsTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Zainstalowane programy").font(.headline)
+            Picker("Architektura", selection: $selectedArchitecture) {
+                ForEach(WinLiteArchitecture.allCases) { arch in
+                    Text(arch.rawValue).tag(arch)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            if filteredPrograms.isEmpty {
+                ContentUnavailableView(
+                    "Brak programów",
+                    systemImage: "app.dashed",
+                    description: Text("Nie znaleziono programów \\(selectedArchitecture.rawValue) w folderach Program Files.")
+                )
+            } else {
+                List(filteredPrograms, id: \\.self) { exe in
+                    Button {
+                        open(exe)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(exe.deletingPathExtension().lastPathComponent)
+                                .foregroundColor(.primary)
+                            Text(exe.deletingLastPathComponent().path.replacingOccurrences(of: Session.drive.path, with: "C:"))
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .disabled(session.running)
+                }
+                .listStyle(.plain)
+            }
+            Button {
+                refreshPrograms()
+                session.refreshInstalled()
+            } label: {
+                Label("Odśwież listę", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.horizontal)
+        .padding(.bottom)
     }
 }
 
