@@ -1912,6 +1912,76 @@ impl<'a> Machine<'a> {
             }
             // ---- teksty ----
             "lstrlenW" => self.mem.wstr(a[0]).encode_utf16().count() as u64,
+            "lstrlenA" => self.cstr(a[0]).len() as u64,
+            "lstrcpynW" => {
+                if a[0] == 0 || a[1] == 0 || a[2] == 0 { 0 } else {
+                    let src = self.mem.wstr(a[1]);
+                    self.mem.put_wstr(a[0], &src, (a[2] as u32 as usize).min(32768));
+                    a[0]
+                }
+            }
+            "SetErrorMode" => 0,
+            "GetVersionExW" | "GetVersionExA" => {
+                let p = a[0];
+                if p == 0 { 0 } else {
+                    let size = self.mem.u32(p) as usize;
+                    if size < 20 { 0 } else {
+                        self.mem.w32(p + 4, 10);
+                        self.mem.w32(p + 8, 0);
+                        self.mem.w32(p + 12, 19045);
+                        self.mem.w32(p + 16, 2);
+                        if name.ends_with('W') {
+                            let cap = size.saturating_sub(20).min(256);
+                            for i in 0..cap { self.mem.w8(p + 20 + i as u64, 0); }
+                            if size >= 284 {
+                                self.mem.w16(p + 276, 1);
+                                self.mem.w16(p + 278, 0x0100);
+                                self.mem.w8(p + 280, 0);
+                            }
+                        } else {
+                            let cap = size.saturating_sub(20).min(128);
+                            for i in 0..cap { self.mem.w8(p + 20 + i as u64, 0); }
+                            if size >= 156 {
+                                self.mem.w8(p + 148, 1);
+                                self.mem.w16(p + 150, 0x0100);
+                                self.mem.w8(p + 152, 0);
+                            }
+                        }
+                        1
+                    }
+                }
+            }
+            "wsprintfW" => {
+                if a[0] == 0 || a[1] == 0 { 0 } else {
+                    let fmt = self.mem.wstr(a[1]);
+                    let mut out = String::new();
+                    let mut chars = fmt.chars().peekable();
+                    let mut arg = 2usize;
+                    while let Some(ch) = chars.next() {
+                        if ch != '%' { out.push(ch); continue; }
+                        if chars.peek() == Some(&'%') { chars.next(); out.push('%'); continue; }
+                        let mut spec = String::new();
+                        while let Some(&c) = chars.peek() {
+                            if c.is_ascii_alphabetic() { spec.push(c); chars.next(); break; }
+                            spec.push(c); chars.next();
+                        }
+                        let conv = spec.chars().last().unwrap_or(' ');
+                        let value = a.get(arg).copied().unwrap_or(0);
+                        arg += 1;
+                        match conv {
+                            's' | 'S' => out.push_str(&self.mem.wstr(value)),
+                            'c' | 'C' => out.push(char::from_u32(value as u32 & 0xffff).unwrap_or(char::from_u32(0xfffd).unwrap())),
+                            'd' | 'i' => out.push_str(&(value as u32 as i32).to_string()),
+                            'u' => out.push_str(&(value as u32).to_string()),
+                            'x' => out.push_str(&format!("{:x}", value as u32)),
+                            'X' => out.push_str(&format!("{:X}", value as u32)),
+                            'p' => out.push_str(&format!("{:x}", value as u32)),
+                            _ => { out.push('%'); out.push_str(&spec); }
+                        }
+                    }
+                    self.mem.put_wstr(a[0], &out, 32768) as u64
+                }
+            }
             "lstrcpyW" | "lstrcatW" => {
                 let s = self.mem.wstr(a[1]);
                 let at = if name == "lstrcatW" { a[0] + 2 * self.mem.wstr(a[0]).encode_utf16().count() as u64 } else { a[0] };
@@ -3304,7 +3374,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "GetFileType" | "CharUpperW" | "CharLowerW" | "GetOpenFileNameW" | "GetSaveFileNameW"
         | "GetOpenFileNameA" | "GetSaveFileNameA" | "SHBrowseForFolderW" | "LockResource"
         | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState"
-        | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "InterlockedIncrement"
+        | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "InterlockedIncrement"
         | "InterlockedDecrement" | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
         | "GetSystemTimeAsFileTime" | "SetEvent" | "ResetEvent" | "UnmapViewOfFile"
         | "IsValidCodePage" | "GetTimeZoneInformation" | "RegisterWindowMessageW" => 1,
@@ -3341,7 +3411,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "GetClassInfoExW" | "GetClassNameW" | "GetClassLongW" | "SetClassLongW"
         | "OpenEventW" | "CreateMutexW" | "RegOpenKeyW" | "RegCreateKeyW" | "FindResourceW"
         | "VerifyVersionInfoW" | "GetScrollInfo" | "GetScrollPos" | "GetScrollRange"
-        | "InitializeCriticalSectionEx" | "InterlockedCompareExchange" | "FlushInstructionCache"
+        | "InitializeCriticalSectionEx" | "InterlockedCompareExchange" | "FlushInstructionCache" | "lstrcpynW"
         | "ImageList_Add" | "ImageList_ReplaceIcon" | "SetTextAlign" | "LineTo" | "OpenProcessToken" | "LookupPrivilegeValueW" | "MoveFileExW" => 3,
         // 4 argumenty
         "VirtualAlloc" | "VirtualProtect" | "HeapReAlloc" | "MessageBoxW" | "MessageBoxA"
