@@ -3388,7 +3388,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "GetFileType" | "CharUpperW" | "CharLowerW" | "GetOpenFileNameW" | "GetSaveFileNameW"
         | "GetOpenFileNameA" | "GetSaveFileNameA" | "SHBrowseForFolderW" | "LockResource"
         | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState"
-        | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "InterlockedIncrement"
+        | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "CharNextW" | "InterlockedIncrement"
         | "InterlockedDecrement" | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
         | "GetSystemTimeAsFileTime" | "SetEvent" | "ResetEvent" | "UnmapViewOfFile"
         | "IsValidCodePage" | "GetTimeZoneInformation" | "RegisterWindowMessageW" => 1,
