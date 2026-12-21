@@ -1755,7 +1755,12 @@ impl<'a> Machine<'a> {
                     && narrow.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
                 let wide_is_plain = wide.is_ascii()
                     && wide.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
-                let s = (if narrow_is_dll && !wide_is_plain { narrow } else { wide }).to_ascii_lowercase();
+                let s = (if narrow_is_dll && !wide_is_plain {
+                    narrow.as_str()
+                } else {
+                    wide.as_str()
+                })
+                .to_ascii_lowercase();
                 if s.is_empty() { return Ok(self.fail(126, 0)); }
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
