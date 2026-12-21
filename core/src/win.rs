@@ -2679,7 +2679,7 @@ impl<'a> Machine<'a> {
                     let text_ptr = self.mem.u32(p + 12) as u64;
                     let caption_ptr = self.mem.u32(p + 16) as u64;
                     let style = self.mem.u32(p + 20);
-                    self.message_box(text_ptr, caption_ptr, style)
+                    self.message_box(text_ptr, caption_ptr, style as u64)
                 }
             }
             "MessageBoxA" => {
