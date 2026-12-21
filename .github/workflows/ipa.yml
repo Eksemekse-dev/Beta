@@ -1,0 +1,72 @@
+name: IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  EXE: 7z2602-arm64.exe
+  EXE_URL: https://github.com/ip7z/7zip/releases/download/26.02/7z2602-arm64.exe
+  EXE_SHA256: 7c6fde79ed5e11b81c7bb6573b7962d3b6322aa5fce69c33ed19f672b55173ab
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Testy
+        run: cargo test --release
+      - name: Instalacja 7-Zip i porównanie z oryginałem
+        run: |
+          curl -sSfL -o "$EXE" "$EXE_URL"
+          echo "$EXE_SHA256  $EXE" | sha256sum -c
+          cargo run --release -- "$EXE" drive_c --auto
+          7z x -y -oref "$EXE" > /dev/null
+          diff -r ref "drive_c/Program Files/7-Zip"
+
+  ipa:
+    needs: test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pobranie instalatora
+        run: |
+          curl -sSfL -o "$EXE" "$EXE_URL"
+          echo "$EXE_SHA256  $EXE" | shasum -a 256 -c
+      - name: Budowa IPA
+        run: |
+          ios/build.sh device "$EXE"
+          (cd build/device && zip -qry ../../WinLite.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WinLite-ipa
+          path: WinLite.ipa
+      - name: Uruchomienie w symulatorze iOS
+        run: |
+          ios/build.sh sim "$EXE"
+          udid=$(xcrun simctl list devices available | grep -m1 -E '^ +iPhone' | grep -oE '[0-9A-F-]{36}')
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" build/sim/Payload/WinLite.app
+          SIMCTL_CHILD_WINLITE_AUTO=1 xcrun simctl launch "$udid" dev.eksemekse.winlite
+          data=$(xcrun simctl get_app_container "$udid" dev.eksemekse.winlite data)
+          for _ in $(seq 90); do
+            grep -q WINLITE_DONE "$data/Documents/winlite.log" 2>/dev/null && break
+            sleep 2
+          done
+          sleep 3
+          xcrun simctl io "$udid" screenshot screenshot.png
+          grep -v '^zapis' "$data/Documents/winlite.log"
+          grep -q WINLITE_DONE "$data/Documents/winlite.log"
+          n=$(find "$data/Documents/drive_c/Program Files/7-Zip" -type f | wc -l | tr -d ' ')
+          echo "Plików zainstalowanych na iOS: $n"
+          test "$n" -eq 106
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zrzut-ekranu
+          path: screenshot.png
+          if-no-files-found: ignore

@@ -1,0 +1,5 @@
+/target
+/build
+/drive_c
+*.exe
+*.ipa
