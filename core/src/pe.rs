@@ -3,7 +3,7 @@
 use crate::mem::{Mem, BASE};
 
 pub const IMPORT_BASE: u64 = 0xffff_0000_0000_0000;
-const MAX_IMAGE: usize = 32 << 20;
+const MAX_IMAGE: usize = 64 << 20;
 
 pub const RT_CURSOR: u32 = 1;
 pub const RT_BITMAP: u32 = 2;
@@ -51,6 +51,173 @@ pub struct Accel {
     pub cmd: u16,
 }
 
+#[derive(Clone, Debug)]
+pub struct PeInfo {
+    pub machine: u16,
+    pub arch: &'static str,
+    pub is_pe32_plus: bool,
+    pub subsystem: &'static str,
+    pub entry_rva: u32,
+    pub image_base: u64,
+    pub size_of_image: u32,
+    pub has_relocs: bool,
+    pub is_dotnet: bool,
+    pub sections: Vec<(String, u32, u32)>,
+    pub import_dlls: Vec<String>,
+    pub overlay_bytes: usize,
+    pub overlay_7z_offset: Option<usize>,
+    pub installer_hint: Option<&'static str>,
+}
+
+pub fn machine_name(machine: u16) -> &'static str {
+    match machine {
+        0xaa64 => "ARM64 / AArch64",
+        0xa641 => "ARM64EC (hybrydowy)",
+        0x014c => "x86 32-bit",
+        0x8664 => "x86-64 / AMD64",
+        0x01c0 => "ARM 32-bit",
+        0x01c4 => "ARMv7 Thumb-2",
+        0x0200 => "IA-64",
+        _ => "nieznana architektura",
+    }
+}
+
+fn subsystem_name(sub: u16) -> &'static str {
+    match sub {
+        1 => "Native",
+        2 => "GUI (Windows)",
+        3 => "Console",
+        10 => "EFI",
+        _ => "inne",
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() { return None; }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Analizuje dowolny plik PE (x86, x64, ARM, ARM64) na potrzeby diagnostyki w Dzienniku.
+pub fn inspect(file: &[u8]) -> Result<PeInfo, String> {
+    if file.get(..2) != Some(b"MZ") {
+        return Err("to nie jest plik .exe (brak nagłówka MZ)".into());
+    }
+    let pe = le32(file, 0x3c)? as usize;
+    if le32(file, pe)? != 0x4550 {
+        return Err("brak nagłówka PE".into());
+    }
+    let machine = le16(file, pe + 4)?;
+    let nsec = le16(file, pe + 6)? as usize;
+    let opt = pe + 24;
+    let opt_size = le16(file, pe + 20)? as usize;
+    let sec_off = opt + opt_size;
+    let magic = le16(file, opt)?;
+    let is_pe32_plus = magic == 0x20b;
+    if !is_pe32_plus && magic != 0x10b {
+        return Err(format!("nieznany format nagłówka opcjonalnego PE ({magic:#06x})"));
+    }
+    let entry_rva = le32(file, opt + 16)?;
+    let image_base = if is_pe32_plus {
+        le32(file, opt + 24)? as u64 | ((le32(file, opt + 28)? as u64) << 32)
+    } else {
+        le32(file, opt + 28)? as u64
+    };
+    let size_of_image = le32(file, opt + 56)?;
+    let subsystem = subsystem_name(le16(file, opt + 68).unwrap_or(0));
+    let dd_base = opt + if is_pe32_plus { 112 } else { 96 };
+    let num_rvas = le32(file, opt + if is_pe32_plus { 108 } else { 92 }).unwrap_or(0) as usize;
+    let dir = |n: usize| -> (u32, u32) {
+        if n >= num_rvas { return (0, 0); }
+        let o = dd_base + 8 * n;
+        (le32(file, o).unwrap_or(0), le32(file, o + 4).unwrap_or(0))
+    };
+    let has_relocs = dir(5).1 > 0;
+    let is_dotnet = dir(14).1 > 0;
+
+    let mut sections = Vec::new();
+    let mut max_raw_end = 0usize;
+    let mut sec_ranges = Vec::new();
+    for s in 0..nsec.min(96) {
+        let h = sec_off + 40 * s;
+        if h + 40 > file.len() { break; }
+        let name_raw = &file[h..h + 8];
+        let name = String::from_utf8_lossy(name_raw.split(|&b| b == 0).next().unwrap_or(&[])).into_owned();
+        let vsize = le32(file, h + 8).unwrap_or(0);
+        let va = le32(file, h + 12).unwrap_or(0);
+        let rsize = le32(file, h + 16).unwrap_or(0);
+        let raw = le32(file, h + 20).unwrap_or(0);
+        max_raw_end = max_raw_end.max((raw as usize).saturating_add(rsize as usize));
+        sec_ranges.push((va, vsize.max(rsize), raw));
+        sections.push((name, va, rsize));
+    }
+
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        sec_ranges.iter().find_map(|&(va, span, raw)| {
+            if rva >= va && rva < va.saturating_add(span) {
+                let off = (raw as usize).saturating_add((rva - va) as usize);
+                (off < file.len()).then_some(off)
+            } else { None }
+        })
+    };
+
+    let mut import_dlls = Vec::new();
+    let (imp_rva, imp_len) = dir(1);
+    if imp_rva != 0 && imp_len > 0 {
+        if let Some(mut d) = rva_to_off(imp_rva) {
+            for _ in 0..256 {
+                if d + 20 > file.len() { break; }
+                let name_rva = le32(file, d + 12).unwrap_or(0);
+                if name_rva == 0 { break; }
+                if let Some(no) = rva_to_off(name_rva) {
+                    let end = file[no..].iter().position(|&b| b == 0).unwrap_or(0).min(128);
+                    let dll = String::from_utf8_lossy(&file[no..no + end]).to_ascii_lowercase();
+                    if !dll.is_empty() && !import_dlls.iter().any(|x| x == &dll) {
+                        import_dlls.push(dll);
+                    }
+                }
+                d += 20;
+            }
+        }
+    }
+
+    let overlay_bytes = file.len().saturating_sub(max_raw_end);
+    let overlay_slice = if max_raw_end < file.len() { &file[max_raw_end..] } else { &[] };
+    let overlay_7z_offset = find_bytes(overlay_slice, b"7z\xbc\xaf\x27\x1c").map(|o| max_raw_end + o);
+
+    let scan_head = &file[..file.len().min(2 << 20)];
+    let has_sec = |s: &str| sections.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(s));
+    let installer_hint = if has_sec(".wixburn") {
+        Some("WiX Burn (instalator)")
+    } else if has_sec(".ndata") || find_bytes(scan_head, b"NullsoftInst").is_some() || find_bytes(overlay_slice.get(..overlay_slice.len().min(65536)).unwrap_or(&[]), b"NullsoftInst").is_some() {
+        Some("NSIS (instalator)")
+    } else if find_bytes(scan_head, b"Inno Setup").is_some() {
+        Some("Inno Setup (instalator)")
+    } else if overlay_7z_offset.is_some() {
+        Some("7-Zip SFX (samorozpakowujące archiwum)")
+    } else if is_dotnet {
+        Some(".NET / CLR")
+    } else {
+        None
+    };
+
+    Ok(PeInfo {
+        machine,
+        arch: machine_name(machine),
+        is_pe32_plus,
+        subsystem,
+        entry_rva,
+        image_base,
+        size_of_image,
+        has_relocs,
+        is_dotnet,
+        sections,
+        import_dlls,
+        overlay_bytes,
+        overlay_7z_offset,
+        installer_hint,
+    })
+}
+
 fn le16(d: &[u8], o: usize) -> Result<u16, String> {
     d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]])).ok_or_else(|| "plik PE ucięty".into())
 }
@@ -79,7 +246,14 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
     if le32(file, pe)? != 0x4550 { return Err("brak nagłówka PE".into()); }
     let machine = le16(file, pe + 4)?;
     if machine != 0xaa64 {
-        return Err(format!("obsługiwane są tylko programy ARM64 (ten ma typ {machine:#06x})"));
+        let arch = machine_name(machine);
+        let hint = match machine {
+            0x014c => " To plik 32-bitowy x86 — wiele instalatorów nawet dla aplikacji ARM64 używa launchera x86. Pobierz pełny plik ARM64 lub archiwum .zip/.7z.",
+            0x8664 => " To plik 64-bitowy x86-64 (Intel/AMD), nie ARM64.",
+            0xa641 => " To hybrydowy plik ARM64EC, jeszcze nieobsługiwany.",
+            _ => "",
+        };
+        return Err(format!("obsługiwane są tylko programy ARM64 (ten ma typ {machine:#06x}: {arch}).{hint}"));
     }
     let nsec = le16(file, pe + 6)? as usize;
     let opt = pe + 24;
@@ -480,5 +654,23 @@ mod tests {
         let bmp = decode_dib(&dib).unwrap();
         assert_eq!((bmp.w, bmp.h), (1, 1));
         assert_eq!(bmp.pixels, vec![30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn rozpoznaje_pe32_x86() {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes()); // x86 32-bit
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x010bu16.to_le_bytes()); // PE32
+        pe[0xdc..0xde].copy_from_slice(&2u16.to_le_bytes()); // GUI
+        let info = inspect(&pe).unwrap();
+        assert_eq!(info.machine, 0x014c);
+        assert_eq!(info.arch, "x86 32-bit");
+        assert!(!info.is_pe32_plus);
+        assert_eq!(info.subsystem, "GUI (Windows)");
     }
 }

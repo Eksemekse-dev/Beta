@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import CoreGraphics
 
@@ -141,6 +142,7 @@ final class Session: ObservableObject {
     @Published var dialog: Dialog?
     @Published var gdiImage: CGImage?
     @Published var lines: [String] = []
+    @Published var showLog = false
     @Published var running = false
     @Published var box: (title: String, text: String, flags: UInt32)?
     @Published var useJit = Session.env("WINLITE_JIT") == "1" || Session.jitAvailable
@@ -177,6 +179,7 @@ final class Session: ObservableObject {
         lines = []
         dialog = nil
         gdiImage = nil
+        log("--- Uruchomienie: \(exe.lastPathComponent) ---")
         let jit: Int32 = useJit ? 1 : 0
         let thread = Thread { [self] in
             var callbacks = WinliteCallbacks(
@@ -196,6 +199,9 @@ final class Session: ObservableObject {
                 self.dialog = nil
                 self.gdiImage = nil
                 self.refreshInstalled()
+                if code == -1 {
+                    self.showLog = true
+                }
             }
         }
         thread.stackSize = 8 << 20
@@ -218,7 +224,20 @@ final class Session: ObservableObject {
             h.write(Data((line + "\n").utf8))
             h.closeFile()
         }
-        DispatchQueue.main.async { self.lines.append(line) }
+        DispatchQueue.main.async {
+            self.lines.append(line)
+            if self.lines.count > 1000 {
+                self.lines.removeFirst(self.lines.count - 1000)
+            }
+        }
+    }
+
+    func clearLog() {
+        lines = []
+    }
+
+    func copyLog() {
+        UIPasteboard.general.string = lines.joined(separator: "\n")
     }
 
     private func fetchGdiImage() -> CGImage? {
@@ -724,12 +743,108 @@ struct DesktopIcon: View {
     }
 }
 
+
+struct LogView: View {
+    @ObservedObject var session: Session
+    let size: CGSize
+    @State private var copied = false
+
+    private func lineColor(_ line: String) -> Color {
+        if line.hasPrefix("BŁĄD:") || line.hasPrefix("[err]") || line.contains("kod wyjścia -1") || line.hasPrefix("obsługiwane są tylko") {
+            return Color(red: 0.78, green: 0.1, blue: 0.1)
+        }
+        if line.hasPrefix("brak funkcji") || line.contains("-> brak") || line.contains("(nieobsługiwane)") {
+            return Color(red: 0.72, green: 0.38, blue: 0.0)
+        }
+        if line.hasPrefix("[win]") || line.hasPrefix("[dlg]") || line.hasPrefix("[menu]") || line.hasPrefix("[gdi]") || line.hasPrefix("[class]") || line.hasPrefix("[dll]") || line.hasPrefix("[load]") || line.hasPrefix("[proc]") || line.hasPrefix("[exit]") {
+            return Color(red: 0.05, green: 0.3, blue: 0.65)
+        }
+        if line.hasPrefix("zapis:") {
+            return Color(white: 0.42)
+        }
+        return Color(white: 0.1)
+    }
+
+    private func isHeader(_ line: String) -> Bool {
+        line.hasPrefix("=== WinLite PE") || line.hasPrefix("--- Uruchomienie:")
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("\(session.lines.count) linii")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Button(copied ? "Skopiowano" : "Kopiuj") {
+                    session.copyLog()
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        copied = false
+                    }
+                }
+                .font(.system(size: 11, weight: .medium))
+                .disabled(session.lines.isEmpty)
+                Button("Wyczyść") {
+                    session.clearLog()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .disabled(session.lines.isEmpty)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(white: 0.92))
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if session.lines.isEmpty {
+                            Text("Brak wpisów w dzienniku.")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .padding(.vertical, 4)
+                        } else {
+                            ForEach(Array(session.lines.enumerated()), id: \.offset) { idx, line in
+                                Text(line)
+                                    .font(.system(size: 10, weight: isHeader(line) ? .bold : .regular, design: .monospaced))
+                                    .foregroundColor(lineColor(line))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                                    .id(idx)
+                            }
+                        }
+                        Color.clear.frame(height: 1).id("log_bottom")
+                    }
+                    .padding(6)
+                }
+                .background(Color(white: 0.97))
+                .onChange(of: session.lines.count) { _ in
+                    withAnimation(.easeOut(duration: 0.12)) {
+                        proxy.scrollTo("log_bottom", anchor: .bottom)
+                    }
+                }
+                .onAppear {
+                    proxy.scrollTo("log_bottom", anchor: .bottom)
+                }
+            }
+        }
+        .frame(width: size.width, height: size.height)
+    }
+}
+
 struct Desktop: View {
     @ObservedObject var session: Session
     let program: URL
     let exit: () -> Void
     @State private var showFiles = false
-    @State private var showLog = false
+
+    private var programLabel: String {
+        let lower = program.lastPathComponent.lowercased()
+        if lower.hasPrefix("7z") && lower.contains("arm64") {
+            return "7-Zip Setup"
+        }
+        return program.deletingPathExtension().lastPathComponent
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -741,9 +856,9 @@ struct Desktop: View {
                         if let fm = session.installed7Zip {
                             DesktopIcon(name: "7-Zip", symbol: "archivebox.fill") { session.start(fm) }
                         }
-                        DesktopIcon(name: "7-Zip Setup", symbol: "shippingbox.fill") { session.start(program) }
+                        DesktopIcon(name: programLabel, symbol: "shippingbox.fill") { session.start(program) }
                         DesktopIcon(name: "Dysk C:", symbol: "internaldrive.fill") { showFiles = true }
-                        DesktopIcon(name: "Dziennik", symbol: "doc.text.fill") { showLog = true }
+                        DesktopIcon(name: "Dziennik", symbol: "doc.text.fill") { session.showLog = true }
                     }
                     .padding(10)
                     windows(geo.size)
@@ -766,15 +881,9 @@ struct Desktop: View {
                     Explorer(session: session, size: CGSize(width: min(size.width * 0.9, 420), height: size.height * 0.5))
                 }
             }
-            if showLog {
-                DesktopWindow(title: "Dziennik", onClose: { showLog = false }) {
-                    ScrollView {
-                        Text(session.lines.suffix(200).joined(separator: "\n"))
-                            .font(.system(size: 10, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(6)
-                    }
-                    .frame(width: min(size.width * 0.9, 420), height: size.height * 0.4)
+            if session.showLog {
+                DesktopWindow(title: "Dziennik", onClose: { session.showLog = false }) {
+                    LogView(session: session, size: CGSize(width: min(size.width * 0.94, 460), height: min(size.height * 0.52, 460)))
                 }
             }
             if let d = session.dialog {

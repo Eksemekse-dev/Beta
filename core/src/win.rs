@@ -15,7 +15,7 @@ use crate::ui::{Kind, ListItem, ToolbarBtn};
 use crate::user32::{self, UserState, WndClass};
 use crate::{fs, Event, Host};
 
-const HEAP_START: u64 = BASE + (24 << 20);
+const MIN_HEAP_OFFSET: u64 = 24 << 20;
 const HEAP_END: u64 = BASE + SIZE as u64 - (16 << 20);
 const STACK_TOP: u64 = BASE + SIZE as u64 - (64 << 10);
 const RETURN_SENTINEL: u64 = IMPORT_BASE - 4;
@@ -143,6 +143,10 @@ pub struct Machine<'a> {
     jit: Option<Jit>,
     start_instant: std::time::Instant,
     paint_depth: u32,
+    last_api: String,
+    logged_classes: Vec<String>,
+    logged_dlls: Vec<String>,
+    gdi_logged: bool,
 }
 
 fn exe_win_path(exe: &PathBuf, drive: &PathBuf) -> (String, String) {
@@ -198,8 +202,57 @@ fn fill_toolbar_labels_from_menu(d: &mut crate::ui::Dialog) {
 impl<'a> Machine<'a> {
     pub fn new(exe: PathBuf, drive: PathBuf, args: &str, host: &'a mut dyn Host) -> Result<Self, String> {
         let file = std::fs::read(&exe).map_err(|e| format!("nie można otworzyć {}: {e}", exe.display()))?;
+        let exe_name = exe.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.display().to_string());
+        match pe::inspect(&file) {
+            Ok(info) => {
+                host.log(&format!("=== WinLite PE: {exe_name} ({} B) ===", file.len()));
+                host.log(&format!(
+                    "architektura: {} ({:#06x}), {}, podsystem: {}",
+                    info.arch,
+                    info.machine,
+                    if info.is_pe32_plus { "PE32+ (64-bit)" } else { "PE32 (32-bit)" },
+                    info.subsystem
+                ));
+                host.log(&format!(
+                    "entry: {:#x}, base: {:#x}, obraz: {} B, relokacje: {}",
+                    info.entry_rva,
+                    info.image_base,
+                    info.size_of_image,
+                    if info.has_relocs { "tak" } else { "nie" }
+                ));
+                if !info.sections.is_empty() {
+                    let secs: Vec<&str> = info.sections.iter().take(12).map(|(n, _, _)| n.as_str()).collect();
+                    let suffix = if info.sections.len() > 12 { ", ..." } else { "" };
+                    host.log(&format!("sekcje ({}): {}{suffix}", info.sections.len(), secs.join(", ")));
+                }
+                if info.overlay_bytes > 0 {
+                    if let Some(off) = info.overlay_7z_offset {
+                        host.log(&format!("overlay: {} B (archiwum 7z od {off:#x})", info.overlay_bytes));
+                    } else {
+                        host.log(&format!("overlay: {} B", info.overlay_bytes));
+                    }
+                }
+                if let Some(hint) = info.installer_hint {
+                    host.log(&format!("wykryto: {hint}"));
+                }
+                if !info.import_dlls.is_empty() {
+                    let dlls: Vec<&str> = info.import_dlls.iter().take(16).map(|s| s.as_str()).collect();
+                    let suffix = if info.import_dlls.len() > 16 { ", ..." } else { "" };
+                    host.log(&format!("importy DLL ({}): {}{suffix}", info.import_dlls.len(), dlls.join(", ")));
+                }
+            }
+            Err(e) => {
+                host.log(&format!("[err] {exe_name}: {e}"));
+                return Err(e);
+            }
+        }
         let mut mem = Mem::new();
         let img = pe::load(&file, &mut mem)?;
+        let heap_offset = ((img.size.saturating_add(0x10_0000)) & !0xf_ffff).max(MIN_HEAP_OFFSET);
+        let heap_start = BASE + heap_offset;
+        if heap_start >= HEAP_END {
+            return Err(format!("obraz programu ({} B) jest zbyt duży dla dostępnej pamięci", img.size));
+        }
         std::fs::create_dir_all(drive.join("Temp")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(drive.join("Program Files")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(drive.join("Windows").join("System32")).map_err(|e| e.to_string())?;
@@ -216,7 +269,7 @@ impl<'a> Machine<'a> {
             cwd,
             exit: None,
             last_error: 0,
-            heap_next: HEAP_START,
+            heap_next: heap_start,
             free: BTreeMap::new(),
             sizes: HashMap::new(),
             handles: HashMap::new(),
@@ -235,6 +288,10 @@ impl<'a> Machine<'a> {
             jit: None,
             start_instant: std::time::Instant::now(),
             paint_depth: 0,
+            last_api: String::new(),
+            logged_classes: Vec::new(),
+            logged_dlls: Vec::new(),
+            gdi_logged: false,
         };
         for i in 1..=3 {
             m.handles.insert(i, Handle::Std);
@@ -275,6 +332,18 @@ impl<'a> Machine<'a> {
         let pf_val: Vec<u8> = "C:\\Program Files\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         m.registry.insert("80000002\\software\\microsoft\\windows\\currentversion\\programfilesdir".into(), (1, pf_val));
         m.cpu.x[18] = teb;
+        let dlg_n = pe::list_resources(&mut m.mem, m.img.resources, pe::RT_DIALOG).len();
+        let menu_n = pe::list_resources(&mut m.mem, m.img.resources, pe::RT_MENU).len();
+        let str_n = pe::list_resources(&mut m.mem, m.img.resources, pe::RT_STRING).len();
+        let bmp_n = pe::list_resources(&mut m.mem, m.img.resources, pe::RT_BITMAP).len();
+        let icon_n = pe::list_resources(&mut m.mem, m.img.resources, pe::RT_GROUP_ICON).len();
+        m.host.log(&format!(
+            "[load] entry={:#x} obraz={} B sterta={:#x} importy={} zasoby(dlg={dlg_n} menu={menu_n} str={str_n} bmp={bmp_n} ico={icon_n})",
+            m.img.entry,
+            m.img.size,
+            m.heap_next,
+            m.img.imports.len()
+        ));
         m.cpu.sp = STACK_TOP;
         Ok(m)
     }
@@ -291,17 +360,20 @@ impl<'a> Machine<'a> {
     pub fn run(&mut self) -> Result<u32, String> {
         let peb = self.mem.u64(self.cpu.x[18] + 0x60);
         let r = self.call(self.img.entry, &[peb])?;
+        let code = self.exit.unwrap_or(r as u32);
         if let Some(j) = &self.jit {
             let line = format!("bloki JIT: {}", j.blocks);
             self.host.log(&line);
         }
-        Ok(self.exit.unwrap_or(r as u32))
+        let elapsed_ms = self.start_instant.elapsed().as_millis();
+        self.host.log(&format!("[exit] kod={code} czas={elapsed_ms} ms instrukcje={}", self.cpu.count));
+        Ok(code)
     }
 
     fn call(&mut self, addr: u64, args: &[u64]) -> Result<u64, String> {
         if addr == 0 { return Ok(0); }
         self.depth += 1;
-        if self.depth > 48 { return Err("zbyt głęboka rekurencja wywołań".into()); }
+        if self.depth > 48 { return Err(format!("zbyt głęboka rekurencja wywołań (ostatnie API: {})", self.last_api)); }
         let saved = self.cpu.clone();
         self.cpu.x[..args.len()].copy_from_slice(args);
         self.cpu.x[30] = RETURN_SENTINEL;
@@ -310,18 +382,21 @@ impl<'a> Machine<'a> {
         while self.exit.is_none() && self.cpu.pc != RETURN_SENTINEL {
             if self.cpu.pc >= IMPORT_BASE {
                 let k = ((self.cpu.pc - IMPORT_BASE) / 4) as usize;
-                let (dll, name) = self.img.imports.get(k).cloned().ok_or("skok w nieznane miejsce")?;
+                let (dll, name) = self.img.imports.get(k).cloned().ok_or_else(|| format!("skok w nieznane miejsce (pc {:#x}, ostatnie API: {})", self.cpu.pc, self.last_api))?;
                 let ret = self.cpu.x[30];
                 let a: [u64; 8] = self.cpu.x[..8].try_into().unwrap();
+                self.last_api = format!("{dll}!{name}");
                 let r = self.api(&dll, &name, a)?;
 
                 self.cpu.x[0] = r;
                 self.cpu.pc = ret;
             } else if !self.jit.as_mut().is_some_and(|j| j.run(&mut self.cpu, &mut self.mem)) {
-                self.cpu.step(&mut self.mem)?;
+                if let Err(e) = self.cpu.step(&mut self.mem) {
+                    return Err(format!("{e} (pc {:#x}, ostatnie API: {}, instrukcje: {})", self.cpu.pc, self.last_api, self.cpu.count));
+                }
             }
             if let Some(a) = self.mem.fault {
-                return Err(format!("błędny dostęp do pamięci: {a:#x} (pc {:#x})", self.cpu.pc));
+                return Err(format!("błędny dostęp do pamięci: {a:#x} (pc {:#x}, ostatnie API: {}, instrukcje: {})", self.cpu.pc, self.last_api, self.cpu.count));
             }
         }
         let result = self.cpu.x[0];
@@ -1008,9 +1083,11 @@ impl<'a> Machine<'a> {
 
     fn create_dialog(&mut self, res_id: u32, parent: u64, dlg_proc: u64, init_param: u64) -> Result<u64, String> {
         let Some((addr, _)) = pe::resource(&mut self.mem, self.img.resources, pe::RT_DIALOG, res_id) else {
+            self.host.log(&format!("[dlg] id={res_id} brak zasobu RT_DIALOG"));
             return Ok(0);
         };
         let tmpl = crate::ui::parse_dialog(&mut self.mem, addr);
+        self.host.log(&format!("[dlg] id={res_id} \"{}\" kontrolki={}", tmpl.title, tmpl.controls.len()));
         let hwnd = self.user.create_dialog_from_template(&tmpl, parent, dlg_proc);
         self.send(hwnd, WM_INITDIALOG, 0, init_param)?;
         self.refresh();
@@ -1072,6 +1149,7 @@ impl<'a> Machine<'a> {
             if let Some(cls) = self.user.get_class(&class_name).cloned() {
                 if cls.menu_id != 0 {
                     if let Some(items) = pe::load_menu(&mut self.mem, self.img.resources, cls.menu_id) {
+                        self.host.log(&format!("[menu] id={} pozycje={}", cls.menu_id, items.len()));
                         actual_menu = self.user.add_menu(items);
                     }
                 }
@@ -1081,6 +1159,11 @@ impl<'a> Machine<'a> {
         let hwnd = self.user.create_window(
             ex_style, &class_name, &title, style, x, y, w, h, parent, actual_menu, hinstance, false, 0,
         );
+        if parent == 0 || self.user.windows.len() <= 25 {
+            let (rw, rh) = self.user.windows.get(&hwnd).map(|win| (win.w, win.h)).unwrap_or((w, h));
+            let dim = if rw == i32::MIN || rh == i32::MIN { "auto".to_string() } else { format!("{rw}x{rh}") };
+            self.host.log(&format!("[win] {class_name} \"{title}\" {dim} ({})", if parent == 0 { "top" } else { "child" }));
+        }
         // CREATESTRUCTW na stosie/stercie
         let cs = self.alloc(80);
         self.mem.w64(cs, lp_param);
@@ -1145,6 +1228,10 @@ impl<'a> Machine<'a> {
         };
         let name = self.mem.wstr(name_ptr);
         let (menu_id, menu_name) = self.str_or_int_res(menu_ptr);
+        if !name.is_empty() && !self.logged_classes.iter().any(|c| c == &name) && self.logged_classes.len() < 30 {
+            self.logged_classes.push(name.clone());
+            self.host.log(&format!("[class] {name} (menu={})", menu_id.unwrap_or(0)));
+        }
         self.user.register_class(WndClass {
             name,
             style,
@@ -1368,7 +1455,12 @@ impl<'a> Machine<'a> {
                 let s = self.mem.wstr(a[0]).to_ascii_lowercase();
                 if s.is_empty() { return Ok(self.fail(126, 0)); }
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
-                if matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll") {
+                let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
+                if !self.logged_dlls.iter().any(|d| d == &short) && self.logged_dlls.len() < 40 {
+                    self.logged_dlls.push(short.clone());
+                    self.host.log(&format!("[dll] {short} -> {}", if ok { "ok" } else { "brak" }));
+                }
+                if ok {
                     let h = *self.loaded_modules.entry(short).or_insert_with(|| {
                         self.next_module += 0x1_0000;
                         self.next_module
@@ -1381,7 +1473,12 @@ impl<'a> Machine<'a> {
             "LoadLibraryExA" => {
                 let s = self.cstr(a[0]).to_ascii_lowercase();
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
-                if matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll") {
+                let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll");
+                if !short.is_empty() && !self.logged_dlls.iter().any(|d| d == &short) && self.logged_dlls.len() < 40 {
+                    self.logged_dlls.push(short.clone());
+                    self.host.log(&format!("[dll] {short} -> {}", if ok { "ok" } else { "brak" }));
+                }
+                if ok {
                     *self.loaded_modules.entry(short).or_insert_with(|| {
                         self.next_module += 0x1_0000;
                         self.next_module
@@ -1817,7 +1914,12 @@ impl<'a> Machine<'a> {
                 }
             }
             "DeviceIoControl" => 0,
-            "CreateProcessW" => self.fail(ERR_FILE_NOT_FOUND, 0),
+            "CreateProcessW" => {
+                let app = if a[0] != 0 { self.mem.wstr(a[0]) } else { String::new() };
+                let cmd = if a[1] != 0 { self.mem.wstr(a[1]) } else { String::new() };
+                self.host.log(&format!("[proc] (nieobsługiwane) app=\"{app}\" cmd=\"{cmd}\""));
+                self.fail(ERR_FILE_NOT_FOUND, 0)
+            }
             // ---- powłoka i COM ----
             "SHGetFolderPathW" | "SHGetSpecialFolderPathW" => {
                 let csidl = if name == "SHGetFolderPathW" { a[1] } else { a[2] };
@@ -2146,8 +2248,10 @@ impl<'a> Machine<'a> {
                 let (id, _) = self.str_or_int_res(a[1]);
                 if let Some(id) = id {
                     if let Some(items) = pe::load_menu(&mut self.mem, self.img.resources, id) {
+                        self.host.log(&format!("[menu] id={id} pozycje={}", items.len()));
                         return Ok(self.user.add_menu(items));
                     }
+                    self.host.log(&format!("[menu] id={id} brak"));
                 }
                 self.user.add_menu(Vec::new())
             }
@@ -2375,7 +2479,12 @@ impl<'a> Machine<'a> {
                     self.gdi.delete_dc(hdc);
                 }
                 if let Some(fb) = self.user.active_framebuffer() {
-                    self.host.framebuffer(fb.w, fb.h, &fb.pixels);
+                    let (fw, fh, dirty) = (fb.w, fb.h, fb.dirty);
+                    self.host.framebuffer(fw, fh, &fb.pixels);
+                    if dirty && !self.gdi_logged {
+                        self.gdi_logged = true;
+                        self.host.log(&format!("[gdi] pierwsza klatka {fw}x{fh} px"));
+                    }
                 }
                 1
             }
