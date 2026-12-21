@@ -1748,12 +1748,15 @@ impl<'a> Machine<'a> {
             }
             "LoadLibraryW" | "LoadLibraryExW" => {
                 let wide = self.mem.wstr(a[0]);
-                // Niektóre instalatory przekazują bufor ANSI do wariantu W.
+                // NSIS bywa niekonsekwentny: sprawdzamy oba warianty kodowania,
+                // ale wybieramy ANSI tylko wtedy, gdy zawiera wiarygodną nazwę DLL.
                 let narrow = self.cstr(a[0]);
-                // ANSI passed to a W API otherwise decodes as unrelated UTF-16 characters.
-                let narrow_is_dll = narrow.to_ascii_lowercase().ends_with(".dll")
+                let narrow_lower = narrow.to_ascii_lowercase();
+                let narrow_is_dll = narrow_lower.ends_with(".dll")
                     && narrow.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
-                let s = (if narrow_is_dll { narrow } else { wide }).to_ascii_lowercase();
+                let wide_is_plain = wide.is_ascii()
+                    && wide.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
+                let s = (if narrow_is_dll && !wide_is_plain { narrow } else { wide }).to_ascii_lowercase();
                 if s.is_empty() { return Ok(self.fail(126, 0)); }
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
@@ -1982,9 +1985,14 @@ impl<'a> Machine<'a> {
             "lstrlenW" => self.mem.wstr(a[0]).encode_utf16().count() as u64,
             "lstrlenA" => self.cstr(a[0]).len() as u64,
             "lstrcpynW" => {
-                if a[0] == 0 || a[1] == 0 || a[2] == 0 { 0 } else {
+                // cchMax jest signed INT; wartość ujemna oznacza niepoprawne
+                // wywołanie, a nie ogromny bufor po rzutowaniu na usize.
+                let cap = a[2] as u32 as i32;
+                if a[0] == 0 || a[1] == 0 || cap <= 0 {
+                    0
+                } else {
                     let src = self.mem.wstr(a[1]);
-                    self.mem.put_wstr(a[0], &src, (a[2] as u32 as usize).min(32768));
+                    self.mem.put_wstr(a[0], &src, (cap as usize).min(32768));
                     a[0]
                 }
             }
