@@ -1988,6 +1988,11 @@ impl<'a> Machine<'a> {
                     a[0]
                 }
             }
+            "lstrcmpiW" => {
+                let left = self.mem.wstr(a[0]).to_lowercase();
+                let right = self.mem.wstr(a[1]).to_lowercase();
+                left.cmp(&right) as i32 as u64
+            }
             "SetErrorMode" => 0,
             "GetVersionExW" | "GetVersionExA" => {
                 let p = a[0];
@@ -2665,6 +2670,18 @@ impl<'a> Machine<'a> {
                 self.send(hwnd, msg, wp, lp)?
             }
             "MessageBoxW" => self.message_box(a[1], a[2], a[3]),
+            "MessageBoxIndirectW" => {
+                // MSGBOXPARAMSW (x86): cbSize, hwndOwner, hInstance, text, caption, style, ...
+                let p = a[0];
+                if p == 0 || self.mem.u32(p) < 40 {
+                    0
+                } else {
+                    let text_ptr = self.mem.u32(p + 12) as u64;
+                    let caption_ptr = self.mem.u32(p + 16) as u64;
+                    let style = self.mem.u32(p + 20);
+                    self.message_box(text_ptr, caption_ptr, style)
+                }
+            }
             "MessageBoxA" => {
                 let text = self.cstr(a[1]);
                 let caption = self.cstr(a[2]);
@@ -2868,6 +2885,17 @@ impl<'a> Machine<'a> {
             "TrackPopupMenuEx" => 0,
             "LoadAcceleratorsW" => 0,
             "LoadIconW" | "LoadCursorW" | "SetCursor" | "DestroyIcon" => 1,
+            "LoadImageW" => {
+                // IMAGE_BITMAP resources are supported; unsupported image types return NULL.
+                if a[2] == 0 {
+                    let (id, _) = self.str_or_int_res(a[1]);
+                    if let Some(id) = id {
+                        if let Some(bmp) = pe::load_bitmap(&mut self.mem, self.img.resources, id) {
+                            self.gdi.add_bitmap_data(bmp)
+                        } else { 0 }
+                    } else { 0 }
+                } else { 0 }
+            }
             "LoadBitmapW" => {
                 let (id, _) = self.str_or_int_res(a[1]);
                 if let Some(id) = id {
@@ -3461,7 +3489,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "DeleteCriticalSection" | "RegCloseKey" | "GetDC" | "lstrlenW" | "lstrlenA"
         | "GetFileType" | "CharUpperW" | "CharLowerW" | "GetOpenFileNameW" | "GetSaveFileNameW"
         | "GetOpenFileNameA" | "GetSaveFileNameA" | "SHBrowseForFolderW" | "LockResource"
-        | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState"
+        | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState" | "MessageBoxIndirectW"
         | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "CharNextW" | "InterlockedIncrement"
         | "InterlockedDecrement" | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
         | "GetSystemTimeAsFileTime" | "SetEvent" | "ResetEvent" | "UnmapViewOfFile"
