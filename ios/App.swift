@@ -1080,10 +1080,11 @@ struct ContentView: View {
                     return
                 }
             }
-            guard peMachine(copy) == selectedArchitecture.machine else {
-                let actual = peMachine(copy).map { String(format: "0x%04X", $0) } ?? "nieznana"
-                architectureError = "Wybrano \\(selectedArchitecture.rawValue), ale plik ma architekturę \\(actual). Wybierz pasujący plik EXE."
-                return
+            // Wariant x64/ARM64 opisuje wybrany pakiet. Sam instalator może być
+            // 32-bitowym stubem, więc nie odrzucamy go na podstawie nagłówka PE.
+            session.log("wybrany wariant instalacji: \\(selectedArchitecture.rawValue)")
+            if let machine = peMachine(copy) {
+                session.log(String(format: "architektura pliku instalatora PE: 0x%04X", machine))
             }
             open(copy)
         }
@@ -1099,7 +1100,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
-            Text("Wybierz instalator EXE w tej architekturze. WinLite sprawdzi nagłówek PE przed uruchomieniem.")
+            Text("Wybierz odpowiedni pakiet x64 lub ARM64. Instalator może być 32-bitowym programem rozruchowym, dlatego wybór nie wymusza architektury procesu.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
 
@@ -1114,11 +1115,8 @@ struct ContentView: View {
 
             ForEach(bundled, id: \\.self) { exe in
                 Button {
-                    if peMachine(exe) == selectedArchitecture.machine {
-                        open(exe)
-                    } else {
-                        architectureError = "Dołączony plik nie pasuje do wybranej architektury."
-                    }
+                    session.log("wybrany wariant instalacji: \\(selectedArchitecture.rawValue)")
+                    open(exe)
                 } label: {
                     Label(exe.deletingPathExtension().lastPathComponent, systemImage: "shippingbox")
                         .frame(maxWidth: .infinity, alignment: .leading)
