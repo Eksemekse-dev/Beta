@@ -494,6 +494,22 @@ impl<'a> Machine<'a> {
                 })?;
                 let ret = self.cpu.x[30];
                 let a: [u64; 8] = self.cpu.x[..8].try_into().unwrap();
+                if name == "lstrcpynW" {
+                    let caller = ret;
+                    let code_start = caller.saturating_sub(12);
+                    let mut code = String::new();
+                    for i in 0..24u64 {
+                        code.push_str(&format!("{:02x}", self.mem.u8(code_start + i)));
+                    }
+                    let mut stack = String::new();
+                    for i in 0..12u64 {
+                        stack.push_str(&format!("{:#010x} ", self.mem.u32(sp + i * 4)));
+                    }
+                    self.host.log(&format!(
+                        "[trace] x86-call lstrcpynW thunk={eip:#x} sp={sp:#x} caller={caller:#x} args=[{:#x},{:#x},{:#x}] stack=[{}] caller_bytes@{code_start:#x}={code}",
+                        a[0], a[1], a[2], stack
+                    ));
+                }
                 self.last_api = format!("{dll}!{name}");
                 let r = self.api(&dll, &name, a)?;
                 self.cpu.x[0] = r;
