@@ -1747,9 +1747,8 @@ impl<'a> Machine<'a> {
                 self.mem.put_wstr(a[1], &s, a[2] as u32 as usize) as u64
             }
             "LoadLibraryW" | "LoadLibraryExW" => {
+                // Zapisz oba odczyty i wskaźnik: diagnostyka rozbieżności W/A w stubach NSIS.
                 let wide = self.mem.wstr(a[0]);
-                // NSIS bywa niekonsekwentny: sprawdzamy oba warianty kodowania,
-                // ale wybieramy ANSI tylko wtedy, gdy zawiera wiarygodną nazwę DLL.
                 let narrow = self.cstr(a[0]);
                 let narrow_lower = narrow.to_ascii_lowercase();
                 let narrow_is_dll = narrow_lower.ends_with(".dll")
@@ -1762,7 +1761,10 @@ impl<'a> Machine<'a> {
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
                 if !self.logged_dlls.iter().any(|d| d == &short) && self.logged_dlls.len() < 40 {
                     self.logged_dlls.push(short.clone());
-                    self.host.log(&format!("[dll] {short} -> {}", if ok { "ok" } else { "brak" }));
+                    self.host.log(&format!(
+                        "[dll] api={name} ptr={:#x} wide={:?} ansi={:?} selected={short} -> {}",
+                        a[0], wide, narrow, if ok { "ok" } else { "brak" }
+                    ));
                 }
                 if ok {
                     let h = *self.loaded_modules.entry(short).or_insert_with(|| {
@@ -1988,6 +1990,10 @@ impl<'a> Machine<'a> {
                 // cchMax jest signed INT; wartość ujemna oznacza niepoprawne
                 // wywołanie, a nie ogromny bufor po rzutowaniu na usize.
                 let cap = a[2] as u32 as i32;
+                self.host.log(&format!(
+                    "[trace] lstrcpynW dst={:#x} src={:#x} cchMax={} (raw={:#x})",
+                    a[0], a[1], cap, a[2]
+                ));
                 if a[0] == 0 || a[1] == 0 || cap <= 0 {
                     0
                 } else {
