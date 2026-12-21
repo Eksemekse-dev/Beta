@@ -130,6 +130,7 @@ pub struct Machine<'a> {
     next_handle: u64,
     tls: Vec<u64>,
     registry: HashMap<String, (u32, Vec<u8>)>,
+    environment: HashMap<String, String>,
     reg_keys: HashMap<u64, String>,
     pub user: UserState,
     pub gdi: GdiState,
@@ -286,6 +287,7 @@ impl<'a> Machine<'a> {
             next_handle: 0x100,
             tls: vec![0; 1088],
             registry: HashMap::new(),
+            environment: HashMap::new(),
             reg_keys: HashMap::new(),
             user: UserState::default(),
             gdi: GdiState::default(),
@@ -1676,21 +1678,33 @@ impl<'a> Machine<'a> {
             }
             "SetEnvironmentVariableW" => {
                 let key = self.mem.wstr(a[0]).to_ascii_uppercase();
-                if key.is_empty() { self.fail(87, 0) } else { 1 }
+                if key.is_empty() {
+                    self.fail(87, 0)
+                } else {
+                    if a[1] == 0 {
+                        self.environment.remove(&key);
+                    } else {
+                        let value = self.mem.wstr(a[1]);
+                        self.environment.insert(key, value);
+                    }
+                    1
+                }
             }
             "GetEnvironmentVariableW" => {
                 let key = self.mem.wstr(a[0]).to_ascii_uppercase();
-                let value = match key.as_str() {
-                    "TEMP" | "TMP" => "C:\\Temp",
-                    "WINDIR" | "SYSTEMROOT" => "C:\\Windows",
-                    "PROGRAMFILES" => "C:\\Program Files",
-                    "PATH" => "C:\\Windows\\System32;C:\\Windows",
-                    _ => return Ok(self.fail(203, 0)),
+                let fallback = match key.as_str() {
+                    "TEMP" | "TMP" => Some("C:\\Temp".to_string()),
+                    "WINDIR" | "SYSTEMROOT" => Some("C:\\Windows".to_string()),
+                    "PROGRAMFILES" => Some("C:\\Program Files".to_string()),
+                    "PATH" => Some("C:\\Windows\\System32;C:\\Windows".to_string()),
+                    _ => None,
                 };
+                let value = self.environment.get(&key).cloned().or(fallback);
+                let Some(value) = value else { return Ok(self.fail(203, 0)); };
                 let needed = value.encode_utf16().count();
                 let cap = a[2] as u32 as usize;
                 if a[1] == 0 || cap == 0 { return Ok(self.fail(122, (needed + 1) as u64)); }
-                self.mem.put_wstr(a[1], value, cap);
+                self.mem.put_wstr(a[1], &value, cap);
                 if needed >= cap { self.fail(122, (needed + 1) as u64) } else { needed as u64 }
             }
             "GetStartupInfoW" => {
