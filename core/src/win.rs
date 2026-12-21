@@ -1799,6 +1799,26 @@ impl<'a> Machine<'a> {
                 let current = a[1];
                 if start == 0 || current <= start { start } else { current.saturating_sub(2).max(start) }
             }
+            "MulDiv" => {
+                let x = a[0] as u32 as i32 as i64;
+                let y = a[1] as u32 as i32 as i64;
+                let divisor = a[2] as u32 as i32 as i64;
+                if divisor == 0 {
+                    u32::MAX as u64
+                } else {
+                    let product = x * y;
+                    let mut q = product / divisor;
+                    let rem = product % divisor;
+                    if rem != 0 && rem.abs() * 2 >= divisor.abs() {
+                        q += if (product < 0) ^ (divisor < 0) { -1 } else { 1 };
+                    }
+                    if q < i32::MIN as i64 || q > i32::MAX as i64 {
+                        u32::MAX as u64
+                    } else {
+                        (q as i32 as u32) as u64
+                    }
+                }
+            }
             "GetLastError" => self.last_error as u64,
             "SetLastError" => { self.last_error = a[0] as u32; 0 }
             "SetUnhandledExceptionFilter" => 0,
@@ -3467,6 +3487,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "GetConsoleMode" | "GetCPInfo" | "InterlockedExchange" | "FileTimeToLocalFileTime"
         | "FileTimeToSystemTime" | "IsValidLocale" | "IsDialogMessageW" | "ExitWindowsEx" | "GetSystemDirectoryW" => 2,
         // 3 argumenty
+        "MulDiv" |
         "OpenProcess" | "GetModuleHandleExW" | "GetModuleHandleExA" | "GetModuleFileNameW"
         | "GetModuleFileNameA" | "LoadLibraryExW" | "LoadLibraryExA" | "HeapCreate"
         | "HeapAlloc" | "HeapFree" | "HeapSize" | "GlobalReAlloc" | "LocalReAlloc"
