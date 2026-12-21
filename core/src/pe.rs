@@ -1,9 +1,21 @@
-//! Loader plików PE32+ ARM64 i odczyt zasobów.
+//! Loader plików PE32+ ARM64 oraz odczyt zasobów (dialogi, menu, napisy, bitmapy, ikony, akceleratory).
 
 use crate::mem::{Mem, BASE};
 
 pub const IMPORT_BASE: u64 = 0xffff_0000_0000_0000;
-const MAX_IMAGE: usize = 16 << 20;
+const MAX_IMAGE: usize = 32 << 20;
+
+pub const RT_CURSOR: u32 = 1;
+pub const RT_BITMAP: u32 = 2;
+pub const RT_ICON: u32 = 3;
+pub const RT_MENU: u32 = 4;
+pub const RT_DIALOG: u32 = 5;
+pub const RT_STRING: u32 = 6;
+pub const RT_ACCELERATOR: u32 = 9;
+pub const RT_RCDATA: u32 = 10;
+pub const RT_GROUP_CURSOR: u32 = 12;
+pub const RT_GROUP_ICON: u32 = 14;
+pub const RT_VERSION: u32 = 16;
 
 pub struct Image {
     pub entry: u64,
@@ -11,6 +23,32 @@ pub struct Image {
     /// (dll, funkcja); indeks odpowiada adresowi `IMPORT_BASE + 4 * indeks`.
     pub imports: Vec<(String, String)>,
     pub resources: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MenuItem {
+    pub id: u32,
+    pub text: String,
+    pub is_popup: bool,
+    pub is_separator: bool,
+    pub enabled: bool,
+    pub checked: bool,
+    pub children: Vec<MenuItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BitmapData {
+    pub w: u32,
+    pub h: u32,
+    /// RGBA8, wiersze od góry do dołu.
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Accel {
+    pub virt: u8,
+    pub key: u16,
+    pub cmd: u16,
 }
 
 fn le16(d: &[u8], o: usize) -> Result<u16, String> {
@@ -32,6 +70,10 @@ fn cstr(m: &mut Mem, mut a: u64) -> String {
 }
 
 pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
+    load_at(file, m, BASE)
+}
+
+pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String> {
     if file.get(..2) != Some(b"MZ") { return Err("to nie jest plik .exe".into()); }
     let pe = le32(file, 0x3c)? as usize;
     if le32(file, pe)? != 0x4550 { return Err("brak nagłówka PE".into()); }
@@ -46,7 +88,7 @@ pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
     let size = le32(file, opt + 56)? as usize;
     let headers = le32(file, opt + 60)? as usize;
     if size > MAX_IMAGE || headers > size { return Err("obraz programu jest za duży".into()); }
-    m.write_bytes(BASE, &file[..headers.min(file.len())]);
+    m.write_bytes(load_base, &file[..headers.min(file.len())]);
     for s in 0..nsec {
         let h = sec + 40 * s;
         let va = le32(file, h + 12)? as usize;
@@ -54,26 +96,25 @@ pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
         let raw = le32(file, h + 20)? as usize;
         let data = file.get(raw..raw.saturating_add(raw_size)).ok_or("sekcja poza plikiem")?;
         if va.saturating_add(raw_size) > MAX_IMAGE { return Err("sekcja poza obrazem".into()); }
-        m.write_bytes(BASE + va as u64, data);
+        m.write_bytes(load_base + va as u64, data);
     }
-    // ImageBase = BASE nie wymaga relokacji; inny adres wymaga.
     let image_base = le32(file, opt + 24)? as u64 | ((le32(file, opt + 28)? as u64) << 32);
     let dir = |n: usize| -> Result<(u64, u64), String> {
         Ok((le32(file, opt + 112 + 8 * n)? as u64, le32(file, opt + 116 + 8 * n)? as u64))
     };
-    if image_base != BASE {
+    if image_base != load_base {
         let (rva, len) = dir(5)?;
         if len == 0 { return Err("program bez relokacji pod nietypowym adresem".into()); }
-        let delta = BASE.wrapping_sub(image_base);
+        let delta = load_base.wrapping_sub(image_base);
         let mut off = 0;
         while off + 8 <= len {
-            let page = m.u32(BASE + rva + off) as u64;
-            let block = m.u32(BASE + rva + off + 4) as u64;
+            let page = m.u32(load_base + rva + off) as u64;
+            let block = m.u32(load_base + rva + off + 4) as u64;
             if block < 8 { break; }
             for k in 0..(block - 8) / 2 {
-                let e = m.u16(BASE + rva + off + 8 + 2 * k);
+                let e = m.u16(load_base + rva + off + 8 + 2 * k);
                 if e >> 12 == 10 {
-                    let a = BASE + page + (e & 0xfff) as u64;
+                    let a = load_base + page + (e & 0xfff) as u64;
                     let v = m.u64(a);
                     m.w64(a, v.wrapping_add(delta));
                 }
@@ -83,17 +124,17 @@ pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
     }
     let mut imports = Vec::new();
     let (rva, len) = dir(1)?;
-    let mut d = BASE + rva;
+    let mut d = load_base + rva;
     while len != 0 {
         let (lookup, name, iat) = (m.u32(d) as u64, m.u32(d + 12) as u64, m.u32(d + 16) as u64);
-        if name == 0 || imports.len() > 4096 { break; }
-        let dll = cstr(m, BASE + name).to_ascii_lowercase();
+        if name == 0 || imports.len() > 8192 { break; }
+        let dll = cstr(m, load_base + name).to_ascii_lowercase();
         let table = if lookup != 0 { lookup } else { iat };
-        for k in 0..4096u64 {
-            let t = m.u64(BASE + table + 8 * k);
+        for k in 0..8192u64 {
+            let t = m.u64(load_base + table + 8 * k);
             if t == 0 { break; }
-            let f = if t >> 63 == 1 { format!("#{}", t & 0xffff) } else { cstr(m, BASE + (t & 0x7fff_ffff) + 2) };
-            m.w64(BASE + iat + 8 * k, IMPORT_BASE + 4 * imports.len() as u64);
+            let f = if t >> 63 == 1 { format!("#{}", t & 0xffff) } else { cstr(m, load_base + (t & 0x7fff_ffff) + 2) };
+            m.w64(load_base + iat + 8 * k, IMPORT_BASE + 4 * imports.len() as u64);
             imports.push((dll.clone(), f));
         }
         d += 20;
@@ -101,27 +142,343 @@ pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
     let (res, _) = dir(2)?;
     if m.fault.is_some() { return Err("uszkodzony plik PE".into()); }
     Ok(Image {
-        entry: BASE + le32(file, opt + 16)? as u64,
+        entry: load_base + le32(file, opt + 16)? as u64,
         size: size as u64,
         imports,
-        resources: if res == 0 { 0 } else { BASE + res },
+        resources: if res == 0 { 0 } else { load_base + res },
     })
+}
+
+fn dir_find(m: &mut Mem, root: u64, dir: u64, want_id: Option<u32>, want_name: Option<&str>) -> Option<u32> {
+    let named = m.u16(dir + 12) as u64;
+    let id_count = m.u16(dir + 14) as u64;
+    let total = (named + id_count).min(4096);
+    for k in 0..total {
+        let e = dir + 16 + 8 * k;
+        let name = m.u32(e);
+        let ptr = m.u32(e + 4);
+        if let Some(wn) = want_name {
+            if name & 0x8000_0000 != 0 {
+                let saddr = root + (name & 0x7fff_ffff) as u64;
+                let slen = m.u16(saddr) as usize;
+                let chars: Vec<u16> = (0..slen.min(256)).map(|i| m.u16(saddr + 2 + 2 * i as u64)).collect();
+                let s = String::from_utf16_lossy(&chars);
+                if s.eq_ignore_ascii_case(wn) {
+                    return Some(ptr);
+                }
+            }
+        } else if let Some(wid) = want_id {
+            if name & 0x8000_0000 == 0 && name == wid {
+                return Some(ptr);
+            }
+        } else {
+            return Some(ptr);
+        }
+    }
+    None
 }
 
 /// Szuka zasobu (typ, id) i zwraca (adres, rozmiar).
 pub fn resource(m: &mut Mem, root: u64, kind: u32, id: u32) -> Option<(u64, u32)> {
+    resource_ex(m, root, Some(kind), None, Some(id), None)
+}
+
+/// Szuka zasobu po nazwie lub identyfikatorze (wspiera `MAKEINTRESOURCEW` i napisy).
+pub fn resource_ex(
+    m: &mut Mem,
+    root: u64,
+    kind_id: Option<u32>,
+    kind_name: Option<&str>,
+    name_id: Option<u32>,
+    name_str: Option<&str>,
+) -> Option<(u64, u32)> {
     if root == 0 { return None; }
-    let find = |m: &mut Mem, dir: u64, want: Option<u32>| -> Option<u32> {
-        let n = m.u16(dir + 12) as u64 + m.u16(dir + 14) as u64;
-        (0..n.min(4096)).find_map(|k| {
-            let e = dir + 16 + 8 * k;
-            let name = m.u32(e);
-            want.map_or(true, |w| w == name).then(|| m.u32(e + 4))
-        })
-    };
-    let a = find(m, root, Some(kind))?;
-    let b = find(m, root + (a & 0x7fff_ffff) as u64, Some(id))?;
-    let c = find(m, root + (b & 0x7fff_ffff) as u64, None)?;
+    let a = dir_find(m, root, root, kind_id, kind_name)?;
+    if a & 0x8000_0000 == 0 { return None; }
+    let b = dir_find(m, root, root + (a & 0x7fff_ffff) as u64, name_id, name_str)?;
+    if b & 0x8000_0000 == 0 { return None; }
+    let c = dir_find(m, root, root + (b & 0x7fff_ffff) as u64, None, None)?;
+    if c & 0x8000_0000 != 0 { return None; }
     let leaf = root + c as u64;
-    Some((BASE + m.u32(leaf) as u64, m.u32(leaf + 4)))
+    let rva = m.u32(leaf) as u64;
+    let len = m.u32(leaf + 4);
+    if rva == 0 || len > MAX_IMAGE as u32 { return None; }
+    Some((BASE + rva, len))
+}
+
+/// Zwraca listę wszystkich identyfikatorów zasobów danego typu.
+pub fn list_resources(m: &mut Mem, root: u64, kind: u32) -> Vec<u32> {
+    if root == 0 { return Vec::new(); }
+    let Some(a) = dir_find(m, root, root, Some(kind), None) else { return Vec::new(); };
+    if a & 0x8000_0000 == 0 { return Vec::new(); }
+    let dir = root + (a & 0x7fff_ffff) as u64;
+    let n = (m.u16(dir + 12) as u64 + m.u16(dir + 14) as u64).min(4096);
+    (0..n).filter_map(|k| {
+        let name = m.u32(dir + 16 + 8 * k);
+        (name & 0x8000_0000 == 0).then_some(name)
+    }).collect()
+}
+
+/// Odczytuje napis z zasobu `RT_STRING` (blok `(id >> 4) + 1`, indeks `id & 0xf`).
+pub fn load_string(m: &mut Mem, root: u64, id: u32) -> Option<String> {
+    let block_id = (id >> 4) + 1;
+    let index = (id & 0xf) as usize;
+    let (addr, size) = resource(m, root, RT_STRING, block_id)?;
+    let end = addr + size as u64;
+    let mut p = addr;
+    for i in 0..16 {
+        if p + 2 > end { return None; }
+        let len = m.u16(p) as usize;
+        p += 2;
+        if p + (len as u64) * 2 > end { return None; }
+        if i == index {
+            let chars: Vec<u16> = (0..len).map(|k| m.u16(p + 2 * k as u64)).collect();
+            return Some(String::from_utf16_lossy(&chars));
+        }
+        p += (len as u64) * 2;
+    }
+    None
+}
+
+fn read_wstr_bounded(m: &mut Mem, p: &mut u64, end: u64) -> String {
+    let mut chars = Vec::new();
+    while *p + 2 <= end && chars.len() < 1024 {
+        let c = m.u16(*p);
+        *p += 2;
+        if c == 0 { break; }
+        chars.push(c);
+    }
+    String::from_utf16_lossy(&chars)
+}
+
+fn parse_menu_items(m: &mut Mem, p: &mut u64, end: u64, ex: bool, depth: usize) -> Vec<MenuItem> {
+    let mut items = Vec::new();
+    if depth > 8 { return items; }
+    while *p + 4 <= end && items.len() < 256 {
+        if ex {
+            *p = (*p + 3) & !3;
+            if *p + 14 > end { break; }
+            let _ftype = m.u32(*p);
+            let fstate = m.u32(*p + 4);
+            let id = m.u32(*p + 8);
+            let b_res = m.u16(*p + 12);
+            *p += 14;
+            let text = read_wstr_bounded(m, p, end);
+            let is_popup = b_res & 0x01 != 0;
+            let is_last = b_res & 0x80 != 0;
+            let is_separator = !is_popup && text.is_empty() && (_ftype & 0x800 != 0 || id == 0);
+            let mut children = Vec::new();
+            if is_popup {
+                *p = (*p + 3) & !3;
+                if *p + 4 <= end {
+                    *p += 4; // dwHelpId
+                    children = parse_menu_items(m, p, end, true, depth + 1);
+                }
+            }
+            items.push(MenuItem {
+                id,
+                text,
+                is_popup,
+                is_separator,
+                enabled: fstate & 0x03 == 0,
+                checked: fstate & 0x08 != 0,
+                children,
+            });
+            if is_last { break; }
+        } else {
+            let flags = m.u16(*p);
+            *p += 2;
+            let is_popup = flags & 0x10 != 0; // MF_POPUP
+            let is_last = flags & 0x80 != 0;  // MF_END
+            let id = if is_popup {
+                0
+            } else {
+                if *p + 2 > end { break; }
+                let v = m.u16(*p) as u32;
+                *p += 2;
+                v
+            };
+            let text = read_wstr_bounded(m, p, end);
+            let is_separator = !is_popup && text.is_empty() && (flags & 0x0800 != 0 || id == 0);
+            let children = if is_popup {
+                parse_menu_items(m, p, end, false, depth + 1)
+            } else {
+                Vec::new()
+            };
+            items.push(MenuItem {
+                id,
+                text,
+                is_popup,
+                is_separator,
+                enabled: flags & 0x03 == 0,
+                checked: flags & 0x08 != 0,
+                children,
+            });
+            if is_last { break; }
+        }
+    }
+    items
+}
+
+/// Parsuje zasób `RT_MENU` (`MENUITEMTEMPLATE` i `MENUEX_TEMPLATE_HEADER`).
+pub fn load_menu(m: &mut Mem, root: u64, id: u32) -> Option<Vec<MenuItem>> {
+    let (addr, size) = resource(m, root, RT_MENU, id)?;
+    if size < 4 { return None; }
+    let end = addr + size as u64;
+    let ver = m.u16(addr);
+    let off = m.u16(addr + 2);
+    if ver == 1 && off >= 4 {
+        let mut p = addr + 4 + off as u64;
+        Some(parse_menu_items(m, &mut p, end, true, 0))
+    } else {
+        let mut p = addr + 4 + off as u64;
+        Some(parse_menu_items(m, &mut p, end, false, 0))
+    }
+}
+
+/// Dekoduje tablicę DIB (`BITMAPINFOHEADER` + paleta + piksele) do RGBA8.
+pub fn decode_dib(data: &[u8]) -> Option<BitmapData> {
+    if data.len() < 40 { return None; }
+    let hdr_size = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    if hdr_size < 40 || hdr_size > data.len() { return None; }
+    let w = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let h_raw = i32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let bpp = u16::from_le_bytes([data[14], data[15]]) as usize;
+    let compression = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
+    let clr_used = u32::from_le_bytes([data[32], data[33], data[34], data[35]]) as usize;
+    if w <= 0 || w > 4096 || h_raw == 0 || h_raw.abs() > 4096 { return None; }
+    let w = w as usize;
+    let top_down = h_raw < 0;
+    let h = h_raw.unsigned_abs() as usize;
+
+    let pal_entries = if bpp <= 8 {
+        if clr_used > 0 { clr_used.min(256) } else { 1usize << bpp }
+    } else if compression == 3 && hdr_size == 40 {
+        3
+    } else {
+        0
+    };
+    let pal_off = hdr_size;
+    let bits_off = pal_off + pal_entries * 4;
+    if bits_off > data.len() { return None; }
+    let pal = &data[pal_off..bits_off];
+    let bits = &data[bits_off..];
+    let stride = ((w * bpp + 31) / 32) * 4;
+    let mut pixels = vec![0u8; w * h * 4];
+
+    for row in 0..h {
+        let src_row = if top_down { row } else { h - 1 - row };
+        let row_start = src_row * stride;
+        if row_start >= bits.len() { continue; }
+        let line = &bits[row_start..];
+        for col in 0..w {
+            let dst = (row * w + col) * 4;
+            let (r, g, b, a) = match bpp {
+                1 => {
+                    let byte = *line.get(col / 8)? ;
+                    let idx = ((byte >> (7 - (col % 8))) & 1) as usize;
+                    let o = idx * 4;
+                    (pal[o + 2], pal[o + 1], pal[o], 255)
+                }
+                4 => {
+                    let byte = *line.get(col / 2)?;
+                    let idx = if col % 2 == 0 { byte >> 4 } else { byte & 0xf } as usize;
+                    let o = (idx.min(pal_entries.saturating_sub(1))) * 4;
+                    (pal[o + 2], pal[o + 1], pal[o], 255)
+                }
+                8 => {
+                    let idx = *line.get(col)? as usize;
+                    let o = (idx.min(pal_entries.saturating_sub(1))) * 4;
+                    (pal[o + 2], pal[o + 1], pal[o], 255)
+                }
+                16 => {
+                    let o = col * 2;
+                    let lo = *line.get(o)? as u16;
+                    let hi = *line.get(o + 1)? as u16;
+                    let v = lo | (hi << 8);
+                    ((((v >> 10) & 31) * 255 / 31) as u8, (((v >> 5) & 31) * 255 / 31) as u8, ((v & 31) * 255 / 31) as u8, 255)
+                }
+                24 => {
+                    let o = col * 3;
+                    (*line.get(o + 2)?, *line.get(o + 1)?, *line.get(o)?, 255)
+                }
+                32 => {
+                    let o = col * 4;
+                    (*line.get(o + 2)?, *line.get(o + 1)?, *line.get(o)?, *line.get(o + 3).unwrap_or(&255))
+                }
+                _ => return None,
+            };
+            pixels[dst] = r;
+            pixels[dst + 1] = g;
+            pixels[dst + 2] = b;
+            pixels[dst + 3] = a;
+        }
+    }
+    Some(BitmapData { w: w as u32, h: h as u32, pixels })
+}
+
+/// Ładuje bitmapę `RT_BITMAP` z zasobów PE.
+pub fn load_bitmap(m: &mut Mem, root: u64, id: u32) -> Option<BitmapData> {
+    let (addr, size) = resource(m, root, RT_BITMAP, id)?;
+    let data = m.bytes(addr, size as usize).to_vec();
+    decode_dib(&data)
+}
+
+/// Ładuje tabelę akceleratorów `RT_ACCELERATOR`.
+pub fn load_accelerators(m: &mut Mem, root: u64, id: u32) -> Vec<Accel> {
+    let Some((addr, size)) = resource(m, root, RT_ACCELERATOR, id) else { return Vec::new(); };
+    let mut out = Vec::new();
+    let mut p = addr;
+    let end = addr + size as u64;
+    while p + 8 <= end && out.len() < 512 {
+        let virt = m.read(p, 1) as u8;
+        let key = m.u16(p + 2);
+        let cmd = m.u16(p + 4);
+        out.push(Accel { virt: virt & 0x7f, key, cmd });
+        if virt & 0x80 != 0 { break; }
+        p += 8;
+    }
+    out
+}
+
+/// Zwraca adres pierwszego dopasowanego zasobu `RT_GROUP_ICON` -> `RT_ICON` (rozmiar/bpp).
+pub fn load_icon_info(m: &mut Mem, root: u64, group_id: u32) -> Option<(u32, u32)> {
+    let (addr, size) = resource(m, root, RT_GROUP_ICON, group_id)?;
+    if size < 6 { return None; }
+    let count = m.u16(addr + 4) as usize;
+    if count == 0 || size < (6 + count * 14) as u32 { return None; }
+    let mut best = (0u32, 0u32);
+    for i in 0..count {
+        let e = addr + 6 + (i * 14) as u64;
+        let w = m.read(e, 1) as u32;
+        let h = m.read(e + 1, 1) as u32;
+        let icon_id = m.u16(e + 12) as u32;
+        let size_score = if w == 0 { 256 } else { w.max(h) };
+        if size_score >= best.0 {
+            best = (size_score, icon_id);
+        }
+    }
+    Some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dekoduje_prosta_bitmape_24bpp() {
+        let mut dib = vec![0u8; 40 + 4];
+        dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        // BGR = (10, 20, 30) -> RGB = (30, 20, 10)
+        dib[40] = 10;
+        dib[41] = 20;
+        dib[42] = 30;
+        let bmp = decode_dib(&dib).unwrap();
+        assert_eq!((bmp.w, bmp.h), (1, 1));
+        assert_eq!(bmp.pixels, vec![30, 20, 10, 255]);
+    }
 }

@@ -1,5 +1,32 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CoreGraphics
+
+struct ToolbarButton: Identifiable {
+    let id: Int
+    let text: String
+    let enabled: Bool
+    let isSeparator: Bool
+}
+
+struct ListRow: Identifiable {
+    let id: Int
+    let cols: [String]
+    let isDir: Bool
+    let selected: Bool
+}
+
+struct MenuNode: Identifiable {
+    let id = UUID()
+    let path: String
+    let cmdId: Int
+    let isPopup: Bool
+    let isSeparator: Bool
+    let enabled: Bool
+    let checked: Bool
+    let text: String
+    var children: [MenuNode] = []
+}
 
 struct Control: Identifiable {
     let id: Int
@@ -7,38 +34,117 @@ struct Control: Identifiable {
     let x, y, w, h: CGFloat
     let enabled, visible: Bool
     var text: String
+    var checked = false
+    var progMin: Double = 0
+    var progMax: Double = 100
+    var progPos: Double = 0
+    var toolbarButtons: [ToolbarButton] = []
+    var statusParts: [String] = []
+    var listColumns: [String] = []
+    var listItems: [ListRow] = []
 }
 
 struct Dialog {
     var title = ""
     var w: CGFloat = 1
     var h: CGFloat = 1
+    var isPixels = false
+    var hasGdi = false
+    var gdiW = 0
+    var gdiH = 0
     var controls: [Control] = []
+    var menu: [MenuNode] = []
 
     init(_ raw: String) {
         let lines = raw.split(separator: "\n", omittingEmptySubsequences: true)
+        var rawMenus: [(path: String, node: MenuNode)] = []
+
         for (n, line) in lines.enumerated() {
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
-            if n == 0, f.count == 3 {
+            if n == 0, f.count >= 3 {
                 title = f[0]
                 w = CGFloat(Double(f[1]) ?? 1)
                 h = CGFloat(Double(f[2]) ?? 1)
+                if f.count >= 7 {
+                    isPixels = f[3] == "1"
+                    hasGdi = f[4] == "1"
+                    gdiW = Int(f[5]) ?? 0
+                    gdiH = Int(f[6]) ?? 0
+                }
+            } else if f.first == "chk", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].checked = f[2] == "1"
+            } else if f.first == "prog", f.count >= 5, !controls.isEmpty {
+                let idx = controls.count - 1
+                controls[idx].progMin = Double(f[2]) ?? 0
+                controls[idx].progMax = max(Double(f[3]) ?? 100, controls[idx].progMin + 1)
+                controls[idx].progPos = Double(f[4]) ?? 0
+            } else if f.first == "tb", f.count >= 6, !controls.isEmpty {
+                controls[controls.count - 1].toolbarButtons.append(ToolbarButton(
+                    id: Int(f[2]) ?? 0,
+                    text: f[5],
+                    enabled: f[3] == "1",
+                    isSeparator: f[4] == "1"))
+            } else if f.first == "sb", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].statusParts.append(f[2])
+            } else if f.first == "col", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].listColumns.append(f[2])
+            } else if f.first == "item", f.count >= 6, !controls.isEmpty {
+                let cols = f[5].split(separator: "\u{1f}", omittingEmptySubsequences: false).map(String.init)
+                controls[controls.count - 1].listItems.append(ListRow(
+                    id: Int(f[2]) ?? 0,
+                    cols: cols,
+                    isDir: f[3] == "1",
+                    selected: f[4] == "1"))
+            } else if f.first == "menu", f.count >= 8 {
+                rawMenus.append((f[1], MenuNode(
+                    path: f[1],
+                    cmdId: Int(f[2]) ?? 0,
+                    isPopup: f[3] == "1",
+                    isSeparator: f[4] == "1",
+                    enabled: f[5] == "1",
+                    checked: f[6] == "1",
+                    text: f[7])))
             } else if f.count == 9 {
                 let v = { (i: Int) in CGFloat(Double(f[i]) ?? 0) }
-                controls.append(Control(id: Int(f[0]) ?? 0, kind: f[1], x: v(2), y: v(3), w: v(4), h: v(5),
-                                        enabled: f[6] == "1", visible: f[7] == "1", text: f[8]))
+                let cid = Int(f[0]) ?? 0
+                controls.append(Control(
+                    id: cid,
+                    kind: f[1],
+                    x: v(2), y: v(3), w: v(4), h: v(5),
+                    enabled: f[6] == "1",
+                    visible: f[7] == "1",
+                    text: f[8]))
             }
         }
+        menu = Dialog.buildMenuTree(rawMenus, prefix: "")
+    }
+
+    private static func buildMenuTree(_ flat: [(path: String, node: MenuNode)], prefix: String) -> [MenuNode] {
+        var result: [MenuNode] = []
+        for entry in flat {
+            let parts = entry.path.split(separator: ".").map(String.init)
+            let parent = parts.dropLast().joined(separator: ".")
+            if parent == prefix {
+                var n = entry.node
+                if n.isPopup {
+                    n.children = buildMenuTree(flat, prefix: entry.path)
+                }
+                result.append(n)
+            }
+        }
+        return result
     }
 }
 
 /// Łączy wątek programu z interfejsem.
 final class Session: ObservableObject {
     @Published var dialog: Dialog?
+    @Published var gdiImage: CGImage?
     @Published var lines: [String] = []
     @Published var running = false
     @Published var box: (title: String, text: String, flags: UInt32)?
     @Published var useJit = Session.env("WINLITE_JIT") == "1" || Session.jitAvailable
+    @Published var installed7Zip: URL? = Session.findInstalled7Zip()
 
     static var jitAvailable: Bool { winlite_jit_available() != 0 }
     static func env(_ key: String) -> String? { ProcessInfo.processInfo.environment[key] }
@@ -56,11 +162,21 @@ final class Session: ObservableObject {
     static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     static var drive: URL { documents.appendingPathComponent("drive_c") }
 
-    func start(_ exe: URL) {
+    static func findInstalled7Zip() -> URL? {
+        let candidate = drive.appendingPathComponent("Program Files/7-Zip/7zFM.exe")
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    func refreshInstalled() {
+        installed7Zip = Session.findInstalled7Zip()
+    }
+
+    func start(_ exe: URL, args: String = "") {
         guard !running else { return }
         running = true
         lines = []
         dialog = nil
+        gdiImage = nil
         let jit: Int32 = useJit ? 1 : 0
         let thread = Thread { [self] in
             var callbacks = WinliteCallbacks(
@@ -71,11 +187,15 @@ final class Session: ObservableObject {
                 message_box: { ctx, text, caption, flags in
                     Session.from(ctx).ask(String(cString: caption!), String(cString: text!), flags)
                 })
-            let code = winlite_run(exe.path, Session.drive.path, jit, &callbacks)
+            let code = args.withCString { cArgs in
+                winlite_run_args(exe.path, Session.drive.path, cArgs, jit, &callbacks)
+            }
             log("kod wyjścia \(code)")
             DispatchQueue.main.async {
                 self.running = false
                 self.dialog = nil
+                self.gdiImage = nil
+                self.refreshInstalled()
             }
         }
         thread.stackSize = 8 << 20
@@ -101,8 +221,41 @@ final class Session: ObservableObject {
         DispatchQueue.main.async { self.lines.append(line) }
     }
 
+    private func fetchGdiImage() -> CGImage? {
+        var w: UInt32 = 0
+        var h: UInt32 = 0
+        let needed = winlite_framebuffer(&w, &h, nil, 0)
+        guard needed > 0, w > 0, h > 0, needed == Int(w) * Int(h) * 4 else { return nil }
+        var buf = [UInt8](repeating: 0, count: needed)
+        let copied = buf.withUnsafeMutableBytes { raw -> Int in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            return winlite_framebuffer(&w, &h, ptr, needed)
+        }
+        guard copied == needed else { return nil }
+        let data = Data(buf)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        return CGImage(
+            width: Int(w),
+            height: Int(h),
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: Int(w) * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent)
+    }
+
     private func show(_ raw: String) {
-        DispatchQueue.main.async { self.dialog = Dialog(raw) }
+        let parsed = Dialog(raw)
+        let img = parsed.hasGdi ? fetchGdiImage() : nil
+        DispatchQueue.main.async {
+            self.dialog = parsed
+            self.gdiImage = img
+        }
     }
 
     private func wait(_ raw: String) -> UnsafePointer<CChar>? {
@@ -124,7 +277,6 @@ final class Session: ObservableObject {
         return UnsafePointer(cString)
     }
 
-    /// Przekazuje zdarzenie, tylko jeśli program na nie czeka.
     func send(_ event: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -134,7 +286,6 @@ final class Session: ObservableObject {
         eventReady.signal()
     }
 
-    /// Zamyka działający program (przy wychodzeniu z pulpitu).
     func stop() {
         if box != nil { answer(2) }
         send("quit")
@@ -143,6 +294,18 @@ final class Session: ObservableObject {
     func click(_ id: Int) {
         let edits = (dialog?.controls ?? []).filter { $0.kind == "edit" }.map { "\($0.id)=\($0.text)" }
         send((["click", "\(id)"] + edits).joined(separator: "\n"))
+    }
+
+    func menuCommand(_ id: Int) {
+        send("menu\n\(id)")
+    }
+
+    func selectItem(_ id: Int, index: Int) {
+        send("select\n\(id)\n\(index)")
+    }
+
+    func activateItem(_ id: Int, index: Int) {
+        send("activate\n\(id)\n\(index)")
     }
 
     private func ask(_ title: String, _ text: String, _ flags: UInt32) -> UInt32 {
@@ -157,6 +320,223 @@ final class Session: ObservableObject {
         box = nil
         boxResult = result
         boxReady.signal()
+    }
+}
+
+struct MenuBarView: View {
+    @ObservedObject var session: Session
+    let items: [MenuNode]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                ForEach(items) { node in
+                    let label = node.text.replacingOccurrences(of: "&", with: "")
+                    if node.isPopup {
+                        Menu {
+                            MenuChildren(session: session, children: node.children)
+                        } label: {
+                            Text(label)
+                                .font(.caption)
+                                .foregroundColor(.black)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                        }
+                    } else if !node.isSeparator && !label.isEmpty {
+                        Button(label) { session.menuCommand(node.cmdId) }
+                            .font(.caption)
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .disabled(!node.enabled)
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(height: 24)
+        .background(Color(white: 0.96))
+        .overlay(Divider(), alignment: .bottom)
+    }
+}
+
+struct MenuChildren: View {
+    @ObservedObject var session: Session
+    let children: [MenuNode]
+
+    var body: some View {
+        ForEach(children) { ch in
+            let label = ch.text.replacingOccurrences(of: "&", with: "")
+            if ch.isSeparator {
+                Divider()
+            } else if ch.isPopup {
+                Menu(label) { MenuChildren(session: session, children: ch.children) }
+            } else {
+                Button {
+                    session.menuCommand(ch.cmdId)
+                } label: {
+                    if ch.checked {
+                        Label(label, systemImage: "checkmark")
+                    } else {
+                        Text(label)
+                    }
+                }
+                .disabled(!ch.enabled)
+            }
+        }
+    }
+}
+
+/// Renderuje prawdziwe okno utworzone przez `CreateWindowExW` (menu, pasek narzędzi, lista, pasek stanu i bufor GDI32).
+struct AppWindowView: View {
+    @ObservedObject var session: Session
+    let dialog: Dialog
+    let size: CGSize
+
+    private var toolbars: [Control] { dialog.controls.filter { $0.visible && $0.kind == "toolbar" && !$0.toolbarButtons.isEmpty } }
+    private var combos: [Control] { dialog.controls.filter { $0.visible && $0.kind == "combobox" } }
+    private var listViews: [Control] { dialog.controls.filter { $0.visible && $0.kind == "listview" } }
+    private var statusBars: [Control] { dialog.controls.filter { $0.visible && $0.kind == "statusbar" } }
+    private var hasStructuredChrome: Bool { !toolbars.isEmpty || !listViews.isEmpty || !statusBars.isEmpty || !dialog.menu.isEmpty }
+
+    var body: some View {
+        let winW = min(max(dialog.w, 300), max(size.width - 16, 300))
+        let winH = min(max(dialog.h, 240), max(size.height - 64, 240))
+        VStack(spacing: 0) {
+            if !dialog.menu.isEmpty {
+                MenuBarView(session: session, items: dialog.menu)
+            }
+            if !hasStructuredChrome, let img = session.gdiImage {
+                // Okno rysowane bezpośrednio przez GDI32 (nieznana aplikacja z własnym WM_PAINT)
+                Image(decorative: img, scale: 1.0)
+                    .interpolation(.none)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: winW, height: winH)
+                    .background(Color.white)
+            } else {
+                ForEach(toolbars) { tb in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(tb.toolbarButtons) { b in
+                                if b.isSeparator {
+                                    Divider().frame(height: 18)
+                                } else {
+                                    Button {
+                                        session.click(b.id)
+                                    } label: {
+                                        Text(b.text.isEmpty ? "#\(b.id)" : b.text)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 4)
+                                            .background(Color(white: 0.90))
+                                            .border(Color(white: 0.65))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(!b.enabled)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                    }
+                    .background(Color(white: 0.93))
+                    .overlay(Divider(), alignment: .bottom)
+                }
+                ForEach(combos) { cb in
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder").font(.caption2).foregroundColor(.secondary)
+                        Text(cb.text.isEmpty ? "\\" : cb.text)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white)
+                    .overlay(Divider(), alignment: .bottom)
+                }
+                if let lv = listViews.first {
+                    ListViewWidget(session: session, control: lv)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if let img = session.gdiImage {
+                    Image(decorative: img, scale: 1.0)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color.white)
+                } else {
+                    DialogView(session: session, dialog: dialog, scale: 1.0)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                ForEach(statusBars) { sb in
+                    HStack(spacing: 8) {
+                        let nonEmpty = sb.statusParts.filter { !$0.isEmpty }
+                        Text(nonEmpty.isEmpty ? sb.text : nonEmpty.joined(separator: "  |  "))
+                            .font(.caption2)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(Color(white: 0.92))
+                    .overlay(Divider(), alignment: .top)
+                }
+            }
+        }
+        .frame(width: winW, height: winH)
+    }
+}
+
+struct ListViewWidget: View {
+    @ObservedObject var session: Session
+    let control: Control
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !control.listColumns.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(control.listColumns.indices, id: \.self) { i in
+                        Text(control.listColumns[i])
+                            .font(.caption2.bold())
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color(white: 0.91))
+                .overlay(Divider(), alignment: .bottom)
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(control.listItems) { row in
+                        Button {
+                            session.activateItem(control.id, index: row.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: row.isDir ? "folder.fill" : "doc")
+                                    .font(.caption)
+                                    .foregroundColor(row.isDir ? Color(red: 0.85, green: 0.65, blue: 0.15) : .secondary)
+                                ForEach(row.cols.indices, id: \.self) { ci in
+                                    Text(row.cols[ci])
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(row.selected ? Color.blue.opacity(0.18) : Color.white)
+                            .overlay(Divider().opacity(0.4), alignment: .bottom)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .background(Color.white)
+        }
     }
 }
 
@@ -189,6 +569,30 @@ struct DialogView: View {
         case "button":
             Button { session.click(c.id) } label: { WinButtonLabel(text: label) }
                 .buttonStyle(.plain)
+        case "checkbox":
+            Button { session.click(c.id) } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: c.checked ? "checkmark.square.fill" : "square")
+                    Text(label).lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+        case "radio":
+            Button { session.click(c.id) } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: c.checked ? "largecircle.fill.circle" : "circle")
+                    Text(label).lineLimit(1)
+                }
+            }
+            .buttonStyle(.plain)
+        case "groupbox":
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 2).stroke(Color(white: 0.7), lineWidth: 1).padding(.top, 5)
+                Text(" \(label) ").background(Color(white: 0.94)).padding(.leading, 6)
+            }
+        case "progress":
+            ProgressView(value: min(max(c.progPos, c.progMin), c.progMax), total: c.progMax)
+                .progressViewStyle(.linear)
         case "edit":
             TextField("", text: Binding(
                 get: { session.dialog.flatMap { $0.controls.indices.contains(i) ? $0.controls[i].text : nil } ?? "" },
@@ -287,7 +691,7 @@ struct Explorer: View {
                                 session.start(folder.appendingPathComponent(item.name))
                             }
                         } label: {
-                            Label(item.name, systemImage: item.isDir ? "folder.fill" : "doc")
+                            Label(item.name, systemImage: item.isDir ? "folder.fill" : (item.name.lowercased().hasSuffix(".exe") ? "app.fill" : "doc"))
                                 .font(.footnote)
                                 .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
                         }
@@ -334,6 +738,9 @@ struct Desktop: View {
                     LinearGradient(colors: [Color(red: 0.0, green: 0.35, blue: 0.62), Color(red: 0.02, green: 0.55, blue: 0.7)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
                     VStack(spacing: 16) {
+                        if let fm = session.installed7Zip {
+                            DesktopIcon(name: "7-Zip", symbol: "archivebox.fill") { session.start(fm) }
+                        }
                         DesktopIcon(name: "7-Zip Setup", symbol: "shippingbox.fill") { session.start(program) }
                         DesktopIcon(name: "Dysk C:", symbol: "internaldrive.fill") { showFiles = true }
                         DesktopIcon(name: "Dziennik", symbol: "doc.text.fill") { showLog = true }
@@ -348,6 +755,7 @@ struct Desktop: View {
         }
         .environment(\.colorScheme, .light)
         .background(Color.black.ignoresSafeArea())
+        .onAppear { session.refreshInstalled() }
     }
 
     @ViewBuilder
@@ -370,9 +778,15 @@ struct Desktop: View {
                 }
             }
             if let d = session.dialog {
-                let scale = min((size.width - 16) / d.w, (size.height - 40) / d.h, 2.4)
-                DesktopWindow(title: d.title, onClose: { session.send("close") }) {
-                    DialogView(session: session, dialog: d, scale: scale)
+                if d.isPixels {
+                    DesktopWindow(title: d.title, onClose: { session.send("close") }) {
+                        AppWindowView(session: session, dialog: d, size: size)
+                    }
+                } else {
+                    let scale = min((size.width - 16) / d.w, (size.height - 40) / d.h, 2.4)
+                    DesktopWindow(title: d.title, onClose: { session.send("close") }) {
+                        DialogView(session: session, dialog: d, scale: scale)
+                    }
                 }
             }
             if let box = session.box {
@@ -444,6 +858,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            session.refreshInstalled()
             if Session.env("WINLITE_AUTO") == "1", let exe = bundled.first { open(exe) }
         }
     }
@@ -456,9 +871,14 @@ struct ContentView: View {
     private var launcher: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("WinLite").font(.largeTitle.bold())
+            if let fm = session.installed7Zip {
+                Button("Uruchom 7-Zip") { open(fm) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(session.running)
+            }
             ForEach(bundled, id: \.self) { exe in
                 Button("Zainstaluj 7-Zip") { open(exe) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.bordered)
                     .disabled(session.running)
             }
             Button("Wybierz plik .exe (ARM64)…") { importing = true }

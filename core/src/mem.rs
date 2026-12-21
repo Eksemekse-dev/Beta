@@ -4,16 +4,30 @@
 pub const BASE: u64 = 0x1_4000_0000;
 pub const SIZE: usize = 256 << 20;
 
+pub const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
+
 pub struct Mem {
     data: Vec<u8>,
+    kuser: [u8; 4096],
     /// Pierwszy błędny adres (sprawdzany po każdej instrukcji).
     pub fault: Option<u64>,
 }
 
 impl Mem {
     pub fn new() -> Self {
+        let mut kuser = [0u8; 4096];
+        // NtMajorVersion = 10, NtMinorVersion = 0, NtBuildNumber = 19045
+        kuser[0x26c..0x270].copy_from_slice(&10u32.to_le_bytes());
+        kuser[0x270..0x274].copy_from_slice(&0u32.to_le_bytes());
+        kuser[0x260..0x264].copy_from_slice(&19045u32.to_le_bytes());
+        // NtProductType = WinNt (1)
+        kuser[0x264..0x268].copy_from_slice(&1u32.to_le_bytes());
+        // NumberOfPhysicalPages (2 GB / 4 KB)
+        kuser[0x2e8..0x2ec].copy_from_slice(&0x8_0000u32.to_le_bytes());
+        // ActiveProcessorCount = 4
+        kuser[0x3c0..0x3c4].copy_from_slice(&4u32.to_le_bytes());
         // zapas: JIT sprawdza tylko adres początkowy dostępu (do 16 bajtów)
-        Mem { data: vec![0; SIZE + 64], fault: None }
+        Mem { data: vec![0; SIZE + 64], kuser, fault: None }
     }
 
     /// Adres bloku pamięci w procesie (dla JIT).
@@ -60,6 +74,11 @@ impl Mem {
     #[inline]
     pub fn read(&mut self, addr: u64, n: usize) -> u128 {
         let mut b = [0u8; 16];
+        if addr >= KUSER_SHARED_DATA && addr + n as u64 <= KUSER_SHARED_DATA + 4096 {
+            let o = (addr - KUSER_SHARED_DATA) as usize;
+            b[..n].copy_from_slice(&self.kuser[o..o + n]);
+            return u128::from_le_bytes(b);
+        }
         if let Some(o) = self.off(addr, n) {
             b[..n].copy_from_slice(&self.data[o..o + n]);
         }

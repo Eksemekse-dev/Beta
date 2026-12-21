@@ -10,7 +10,9 @@ Pierwszy cel: instalator 7-Zip (`7z2602-arm64.exe`).
 | JIT ARM64 → ARM64 | `core/src/jit.rs` |
 | Loader PE32+ i zasoby | `core/src/pe.rs` |
 | Interpreter AArch64 | `core/src/cpu.rs` |
-| Funkcje Windows (kernel32, user32, advapi32, shell32, ole32) | `core/src/win.rs` |
+| Menedżer okien, klasy, menu i kontrolki (user32) | `core/src/user32.rs` |
+| Silnik graficzny i bufor klatki RGBA8 (gdi32) | `core/src/gdi32.rs` |
+| Funkcje Windows (kernel32, advapi32, shell32, comctl32, ole32) | `core/src/win.rs` |
 | Okna dialogowe | `core/src/ui.rs` |
 | Dysk `C:` w piaskownicy | `core/src/fs.rs` |
 | Aplikacja iOS (SwiftUI) | `ios/App.swift` |

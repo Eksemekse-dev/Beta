@@ -1,4 +1,5 @@
-//! Funkcje Windows, o które prosi program. Argumenty w x0..x7, wynik w x0.
+//! Funkcje Windows (kernel32, user32, gdi32, comctl32, comdlg32, advapi32, shell32, ole32, oleaut32).
+//! Argumenty w x0..x7, wynik w x0.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
@@ -6,30 +7,105 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::cpu::Cpu;
+use crate::gdi32::{self, Framebuffer, GdiObj, GdiState};
 use crate::jit::Jit;
 use crate::mem::{Mem, BASE, SIZE};
-use crate::pe::{self, Image, IMPORT_BASE};
-use crate::ui::{self, Dialog, Kind};
+use crate::pe::{self, Image, MenuItem, IMPORT_BASE};
+use crate::ui::{Kind, ListItem, ToolbarBtn};
+use crate::user32::{self, UserState, WndClass};
 use crate::{fs, Event, Host};
 
-const HEAP_START: u64 = BASE + (16 << 20);
+const HEAP_START: u64 = BASE + (24 << 20);
 const HEAP_END: u64 = BASE + SIZE as u64 - (16 << 20);
 const STACK_TOP: u64 = BASE + SIZE as u64 - (64 << 10);
 const RETURN_SENTINEL: u64 = IMPORT_BASE - 4;
 const INVALID: u64 = u64::MAX;
-const HWND_DLG: u64 = 0x1_0000;
 
 const ERR_FILE_NOT_FOUND: u32 = 2;
 const ERR_ACCESS_DENIED: u32 = 5;
 const ERR_NO_MORE_FILES: u32 = 18;
 const ERR_ALREADY_EXISTS: u32 = 183;
 
+// Wybrane komunikaty Win32
+const WM_CREATE: u32 = 0x0001;
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_QUIT: u32 = 0x0012;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETFONT: u32 = 0x0030;
+const WM_GETFONT: u32 = 0x0031;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_NCCALCSIZE: u32 = 0x0083;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_INITDIALOG: u32 = 0x0110;
+const WM_COMMAND: u32 = 0x0111;
+
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_INSERTSTRING: u32 = 0x0181;
+const LB_DELETESTRING: u32 = 0x0182;
+const LB_RESETCONTENT: u32 = 0x0184;
+const LB_SETCURSEL: u32 = 0x0186;
+const LB_GETCURSEL: u32 = 0x0188;
+const LB_GETTEXT: u32 = 0x0189;
+const LB_GETTEXTLEN: u32 = 0x018A;
+const LB_GETCOUNT: u32 = 0x018B;
+
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_DELETESTRING: u32 = 0x0144;
+const CB_GETCOUNT: u32 = 0x0146;
+const CB_GETCURSEL: u32 = 0x0147;
+const CB_RESETCONTENT: u32 = 0x014B;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+
+const PBM_SETPOS: u32 = 0x0402;
+const PBM_DELTAPOS: u32 = 0x0403;
+const PBM_SETRANGE32: u32 = 0x0406;
+
+const WM_USER_1: u32 = 0x0401; // PBM_SETRANGE / TB_ENABLEBUTTON
+const TB_BUTTONCOUNT: u32 = 0x0418;
+const TB_ADDBUTTONSW: u32 = 0x0444;
+const TB_INSERTBUTTONW: u32 = 0x0443;
+const TB_BUTTONSTRUCTSIZE: u32 = 0x041E;
+const TB_ADDSTRINGW: u32 = 0x044D;
+
+const SB_SETTEXTW: u32 = 0x040B;
+const SB_SETPARTS: u32 = 0x0404;
+
+const LVM_GETITEMCOUNT: u32 = 0x1004;
+const LVM_DELETEALLITEMS: u32 = 0x1009;
+const LVM_GETNEXTITEM: u32 = 0x100C;
+const LVM_INSERTITEMW: u32 = 0x104D;
+const LVM_GETITEMW: u32 = 0x104B;
+const LVM_SETITEMW: u32 = 0x104C;
+const LVM_INSERTCOLUMNW: u32 = 0x1061;
+const LVM_SETITEMTEXTW: u32 = 0x1074;
+const LVM_SETIMAGELIST: u32 = 0x1003;
+const LVM_GETIMAGELIST: u32 = 0x1002;
+const LVM_SETITEMCOUNT: u32 = 0x102F;
+
 enum Handle {
     File(File),
     Std,
     Find(VecDeque<(String, bool, u64)>),
+    Event { signaled: bool },
+    Mapping,
+    Snapshot,
 }
 
+#[derive(Clone)]
 struct Msg {
     hwnd: u64,
     msg: u32,
@@ -45,6 +121,7 @@ pub struct Machine<'a> {
     drive: PathBuf,
     exe_host: PathBuf,
     exe_win: String,
+    cwd: String,
     exit: Option<u32>,
     last_error: u32,
     heap_next: u64,
@@ -55,13 +132,67 @@ pub struct Machine<'a> {
     tls: Vec<u64>,
     registry: HashMap<String, (u32, Vec<u8>)>,
     reg_keys: HashMap<u64, String>,
-    pub dialog: Option<Dialog>,
-    dlgproc: u64,
+    pub user: UserState,
+    pub gdi: GdiState,
     queue: VecDeque<Msg>,
     static_strings: HashMap<&'static str, u64>,
+    loaded_modules: HashMap<String, u64>,
+    next_module: u64,
     depth: u32,
     pub unknown: Vec<String>,
     jit: Option<Jit>,
+    start_instant: std::time::Instant,
+    paint_depth: u32,
+}
+
+fn exe_win_path(exe: &PathBuf, drive: &PathBuf) -> (String, String) {
+    let abs_exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.clone());
+    let abs_drive = std::fs::canonicalize(drive).unwrap_or_else(|_| drive.clone());
+    if let Ok(rel) = abs_exe.strip_prefix(&abs_drive) {
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let full = format!("C:\\{}", parts.join("\\"));
+        let cwd = if parts.len() > 1 {
+            format!("C:\\{}", parts[..parts.len() - 1].join("\\"))
+        } else {
+            "C:\\".into()
+        };
+        return (full, cwd);
+    }
+    let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("app.exe".into());
+    (format!("C:\\Temp\\{name}"), "C:\\Temp".into())
+}
+
+
+fn find_menu_label(items: &[MenuItem], id: u32) -> Option<String> {
+    for it in items {
+        if !it.is_popup && it.id == id && !it.text.is_empty() {
+            let clean = it.text.replace('&', "");
+            let short = clean.split('\t').next().unwrap_or(&clean).trim();
+            return Some(short.trim_end_matches("...").trim().to_string());
+        }
+        if let Some(sub) = find_menu_label(&it.children, id) {
+            return Some(sub);
+        }
+    }
+    None
+}
+
+fn fill_toolbar_labels_from_menu(d: &mut crate::ui::Dialog) {
+    if d.menu.is_empty() { return; }
+    for c in &mut d.controls {
+        if c.kind == Kind::Toolbar {
+            for b in &mut c.toolbar_buttons {
+                if !b.is_separator && b.text.is_empty() {
+                    if let Some(lbl) = find_menu_label(&d.menu, b.id) {
+                        b.text = lbl;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Machine<'a> {
@@ -71,14 +202,39 @@ impl<'a> Machine<'a> {
         let img = pe::load(&file, &mut mem)?;
         std::fs::create_dir_all(drive.join("Temp")).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(drive.join("Program Files")).map_err(|e| e.to_string())?;
-        let name = exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("app.exe".into());
-        let exe_win = format!("C:\\Temp\\{name}");
+        std::fs::create_dir_all(drive.join("Windows").join("System32")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(drive.join("Users").join("Public").join("Desktop")).map_err(|e| e.to_string())?;
+        let (exe_win, cwd) = exe_win_path(&exe, &drive);
         let mut m = Machine {
-            cpu: Cpu::new(), mem, img, host, drive, exe_host: exe, exe_win,
-            exit: None, last_error: 0, heap_next: HEAP_START, free: BTreeMap::new(), sizes: HashMap::new(),
-            handles: HashMap::new(), next_handle: 0x100, tls: vec![0; 1088], registry: HashMap::new(),
-            reg_keys: HashMap::new(), dialog: None, dlgproc: 0, queue: VecDeque::new(),
-            static_strings: HashMap::new(), depth: 0, unknown: Vec::new(), jit: None,
+            cpu: Cpu::new(),
+            mem,
+            img,
+            host,
+            drive,
+            exe_host: exe,
+            exe_win,
+            cwd,
+            exit: None,
+            last_error: 0,
+            heap_next: HEAP_START,
+            free: BTreeMap::new(),
+            sizes: HashMap::new(),
+            handles: HashMap::new(),
+            next_handle: 0x100,
+            tls: vec![0; 1088],
+            registry: HashMap::new(),
+            reg_keys: HashMap::new(),
+            user: UserState::default(),
+            gdi: GdiState::default(),
+            queue: VecDeque::new(),
+            static_strings: HashMap::new(),
+            loaded_modules: HashMap::new(),
+            next_module: 0x6000_0000,
+            depth: 0,
+            unknown: Vec::new(),
+            jit: None,
+            start_instant: std::time::Instant::now(),
+            paint_depth: 0,
         };
         for i in 1..=3 {
             m.handles.insert(i, Handle::Std);
@@ -90,7 +246,16 @@ impl<'a> Machine<'a> {
         let a = m.alloc(cmd.len() as u64 + 1);
         m.mem.write_bytes(a, cmd.as_bytes());
         m.static_strings.insert("cmda", a);
-        let env = m.alloc(4);
+        let env = m.new_wstr_multi(&[
+            "PATH=C:\\Windows\\System32;C:\\Windows",
+            "SystemRoot=C:\\Windows",
+            "WINDIR=C:\\Windows",
+            "TEMP=C:\\Temp",
+            "TMP=C:\\Temp",
+            "ProgramFiles=C:\\Program Files",
+            "USERPROFILE=C:\\Users\\Public",
+            "APPDATA=C:\\Users\\Public\\AppData\\Roaming",
+        ]);
         m.static_strings.insert("env", env);
         // TEB i PEB
         let teb = m.alloc(0x2000);
@@ -104,12 +269,11 @@ impl<'a> Machine<'a> {
         m.mem.w64(teb + 0x58, tls_array);
         m.mem.w64(teb + 0x60, peb);
         m.mem.w64(peb + 0x10, BASE);
-        // RTL_USER_PROCESS_PARAMETERS (CRT czyta z niej flagi przy wychodzeniu)
         let params = m.alloc(0x1000);
         m.mem.w64(peb + 0x20, params);
-        let key = "80000002\\software\\microsoft\\windows\\currentversion\\programfilesdir";
-        let value: Vec<u8> = "C:\\Program Files\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        m.registry.insert(key.into(), (1, value));
+        // Standardowe klucze rejestru
+        let pf_val: Vec<u8> = "C:\\Program Files\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        m.registry.insert("80000002\\software\\microsoft\\windows\\currentversion\\programfilesdir".into(), (1, pf_val));
         m.cpu.x[18] = teb;
         m.cpu.sp = STACK_TOP;
         Ok(m)
@@ -119,13 +283,11 @@ impl<'a> Machine<'a> {
         self.host.log(if jit { "tryb: JIT" } else { "tryb: interpreter" });
     }
 
-    /// Włącza JIT, jeśli system na to pozwala.
     pub fn enable_jit(&mut self) -> bool {
         self.jit = Jit::new(self.img.size);
         self.jit.is_some()
     }
 
-    /// Uruchamia program od punktu wejścia; zwraca kod wyjścia.
     pub fn run(&mut self) -> Result<u32, String> {
         let peb = self.mem.u64(self.cpu.x[18] + 0x60);
         let r = self.call(self.img.entry, &[peb])?;
@@ -136,22 +298,23 @@ impl<'a> Machine<'a> {
         Ok(self.exit.unwrap_or(r as u32))
     }
 
-    /// Wywołuje funkcję programu i czeka na powrót (także dla okien dialogowych).
     fn call(&mut self, addr: u64, args: &[u64]) -> Result<u64, String> {
+        if addr == 0 { return Ok(0); }
         self.depth += 1;
-        if self.depth > 32 { return Err("zbyt głęboka rekurencja wywołań".into()); }
+        if self.depth > 48 { return Err("zbyt głęboka rekurencja wywołań".into()); }
         let saved = self.cpu.clone();
         self.cpu.x[..args.len()].copy_from_slice(args);
         self.cpu.x[30] = RETURN_SENTINEL;
-        self.cpu.sp -= 0x100;
+        self.cpu.sp = (self.cpu.sp.saturating_sub(0x100)) & !0xf;
         self.cpu.pc = addr;
         while self.exit.is_none() && self.cpu.pc != RETURN_SENTINEL {
             if self.cpu.pc >= IMPORT_BASE {
                 let k = ((self.cpu.pc - IMPORT_BASE) / 4) as usize;
-                let name = self.img.imports.get(k).map(|i| i.1.clone()).ok_or("skok w nieznane miejsce")?;
+                let (dll, name) = self.img.imports.get(k).cloned().ok_or("skok w nieznane miejsce")?;
                 let ret = self.cpu.x[30];
                 let a: [u64; 8] = self.cpu.x[..8].try_into().unwrap();
-                let r = self.api(&name, a)?;
+                let r = self.api(&dll, &name, a)?;
+
                 self.cpu.x[0] = r;
                 self.cpu.pc = ret;
             } else if !self.jit.as_mut().is_some_and(|j| j.run(&mut self.cpu, &mut self.mem)) {
@@ -213,12 +376,60 @@ impl<'a> Machine<'a> {
         p
     }
 
+    fn new_wstr_multi(&mut self, entries: &[&str]) -> u64 {
+        let mut units = Vec::new();
+        for e in entries {
+            units.extend(e.encode_utf16());
+            units.push(0);
+        }
+        units.push(0);
+        let p = self.alloc(2 * units.len() as u64);
+        for (i, u) in units.iter().enumerate() {
+            self.mem.w16(p + 2 * i as u64, *u);
+        }
+        p
+    }
+
+    fn cstr(&mut self, mut a: u64) -> String {
+        let mut v = Vec::new();
+        while a != 0 && v.len() < 4096 {
+            let b = self.mem.read(a, 1) as u8;
+            if b == 0 { break; }
+            v.push(b);
+            a += 1;
+        }
+        String::from_utf8_lossy(&v).into_owned()
+    }
+
+    fn put_cstr(&mut self, a: u64, s: &str, cap: usize) -> usize {
+        if a == 0 || cap == 0 { return 0; }
+        let b = s.as_bytes();
+        let n = b.len().min(cap - 1);
+        self.mem.write_bytes(a, &b[..n]);
+        self.mem.write(a + n as u64, 1, 0);
+        n
+    }
+
+    fn str_or_int_res(&mut self, p: u64) -> (Option<u32>, Option<String>) {
+        if p == 0 {
+            (None, None)
+        } else if p <= 0xffff {
+            (Some(p as u32), None)
+        } else {
+            (None, Some(self.mem.wstr(p)))
+        }
+    }
+
     // ---- pliki ----
 
     fn path(&mut self, p: u64) -> (String, PathBuf) {
         let s = self.mem.wstr(p);
-        let w = fs::normalize(&s, "C:\\Temp");
-        let h = if w.eq_ignore_ascii_case(&self.exe_win) { self.exe_host.clone() } else { fs::host_path(&self.drive, &w) };
+        let w = fs::normalize(&s, &self.cwd);
+        let h = if w.eq_ignore_ascii_case(&self.exe_win) {
+            self.exe_host.clone()
+        } else {
+            fs::host_path(&self.drive, &w)
+        };
         (w, h)
     }
 
@@ -246,7 +457,9 @@ impl<'a> Machine<'a> {
         let (win, path) = self.path(a[0]);
         let write = a[1] & (0x4000_0000 | 0x1000_0000) != 0;
         let disposition = a[4] as u32;
-        if write && path == self.exe_host { return self.fail(ERR_ACCESS_DENIED, INVALID); }
+        if write && path == self.exe_host {
+            return self.fail(ERR_ACCESS_DENIED, INVALID);
+        }
         let existed = path.exists();
         let mut o = OpenOptions::new();
         o.read(true).write(write);
@@ -299,7 +512,7 @@ impl<'a> Machine<'a> {
 
     fn find_first(&mut self, pattern: u64, out: u64) -> u64 {
         let s = self.mem.wstr(pattern);
-        let win = fs::normalize(&s, "C:\\Temp");
+        let win = fs::normalize(&s, &self.cwd);
         let (dir, pat) = win.rsplit_once('\\').unwrap_or(("C:", "*"));
         let host = fs::host_path(&self.drive, &format!("{dir}\\"));
         let pat = pat.to_lowercase();
@@ -309,7 +522,7 @@ impl<'a> Machine<'a> {
                 let meta = e.metadata().ok()?;
                 let low = name.to_lowercase();
                 let ok = match pat.split_once('*') {
-                    Some((a, b)) => pat == "*.*" || (low.starts_with(a) && low.ends_with(b.trim_start_matches('*'))),
+                    Some((a, b)) => pat == "*" || pat == "*.*" || (low.starts_with(a) && low.ends_with(b.trim_start_matches('*'))),
                     None => low == pat,
                 };
                 ok.then(|| (name, meta.is_dir(), meta.len()))
@@ -324,46 +537,627 @@ impl<'a> Machine<'a> {
         }
     }
 
-    // ---- okna ----
+    // ---- okna & grafika ----
 
-    fn control(&mut self, id: u64) -> Option<&mut ui::Control> {
-        self.dialog.as_mut()?.controls.iter_mut().find(|c| c.id == id as u32)
-    }
-
-    fn hwnd_to_id(&self, hwnd: u64) -> Option<u32> {
-        let k = hwnd.checked_sub(HWND_DLG + 1)? as usize;
-        self.dialog.as_ref()?.controls.get(k).map(|c| c.id)
-    }
-
-    fn id_to_hwnd(&self, id: u64) -> u64 {
-        self.dialog.as_ref()
-            .and_then(|d| d.controls.iter().position(|c| c.id == id as u32))
-            .map_or(0, |k| HWND_DLG + 1 + k as u64)
+    fn fetch_lv_dispinfo(&mut self, lv: u64, parent: u64, ctrl_id: u32, idx: usize, lparam: u64, ncols: usize) -> Result<(), String> {
+        let disp = self.alloc(128);
+        let text_buf = self.alloc(520);
+        for sub in 0..ncols.max(1) {
+            self.mem.fill(disp, 128, 0);
+            self.mem.fill(text_buf, 520, 0);
+            // NMHDR (24 bajty na ARM64)
+            self.mem.w64(disp, lv);
+            self.mem.w64(disp + 8, ctrl_id as u64);
+            self.mem.w32(disp + 16, (-177i32) as u32); // LVN_GETDISPINFOW
+            // LVITEMW (offset 24)
+            self.mem.w32(disp + 24, 0x0001 | 0x0002); // LVIF_TEXT | LVIF_IMAGE
+            self.mem.w32(disp + 28, idx as u32);      // iItem
+            self.mem.w32(disp + 32, sub as u32);      // iSubItem
+            self.mem.w64(disp + 48, text_buf);        // pszText
+            self.mem.w32(disp + 56, 259);             // cchTextMax
+            self.mem.w64(disp + 64, lparam);          // lParam
+            let _ = self.send(parent, WM_NOTIFY, ctrl_id as u64, disp)?;
+            let ptr = self.mem.u64(disp + 48);
+            let txt = if ptr != 0 && ptr != INVALID { self.mem.wstr(ptr) } else { String::new() };
+            let i_img = self.mem.u32(disp + 60);
+            if let Some(w) = self.user.windows.get_mut(&lv) {
+                if let Some(it) = w.list_items.get_mut(idx) {
+                    if sub >= it.cols.len() { it.cols.resize(sub + 1, String::new()); }
+                    it.cols[sub] = txt;
+                    if sub == 0 && i_img == 0 { it.is_dir = true; }
+                }
+            }
+        }
+        self.release(text_buf);
+        self.release(disp);
+        Ok(())
     }
 
     fn refresh(&mut self) {
-        if let Some(d) = &self.dialog { self.host.update(d); }
+        let Some(top) = self.user.active_top() else { return };
+        if let Some(mut d) = self.user.snapshot(top) {
+            fill_toolbar_labels_from_menu(&mut d);
+            if let Some(fb) = self.user.active_framebuffer() {
+                self.host.framebuffer(fb.w, fb.h, &fb.pixels);
+            }
+            self.host.update(&d);
+        }
+    }
+
+    fn with_dc_fb<R>(&mut self, hdc: u64, f: impl FnOnce(&mut Framebuffer, (i32, i32)) -> R) -> Option<R> {
+        let dc = self.gdi.dcs.get(&hdc)?.clone();
+        let org = (dc.org_x, dc.org_y);
+        if dc.is_memory {
+            let bmp = self.gdi.objects.get_mut(&dc.selected_bitmap)?;
+            if let GdiObj::Bitmap(fb) = bmp {
+                return Some(f(fb, org));
+            }
+            None
+        } else {
+            let hwnd = if dc.hwnd != 0 { dc.hwnd } else { self.user.active_top()? };
+            let win = self.user.windows.get_mut(&hwnd)?;
+            let bg = self.gdi.brush_color(win.hbrush, None).unwrap_or(gdi32::get_sys_color(5));
+            let fb = win.ensure_fb(bg);
+            Some(f(fb, org))
+        }
+    }
+
+    fn get_dc_fb_clone(&self, hdc: u64) -> Option<Framebuffer> {
+        let dc = self.gdi.dcs.get(&hdc)?;
+        if dc.is_memory {
+            match self.gdi.objects.get(&dc.selected_bitmap)? {
+                GdiObj::Bitmap(fb) => Some(fb.clone()),
+                _ => None,
+            }
+        } else {
+            let hwnd = if dc.hwnd != 0 { dc.hwnd } else { self.user.active_top()? };
+            self.user.windows.get(&hwnd)?.fb.clone()
+        }
+    }
+
+    fn paint_window(&mut self, hwnd: u64) -> Result<(), String> {
+        if self.paint_depth > 4 { return Ok(()); }
+        let Some(win) = self.user.windows.get(&hwnd) else { return Ok(()) };
+        if win.is_dialog || win.wndproc == 0 || !win.visible { return Ok(()); }
+        self.paint_depth += 1;
+        let hdc = self.gdi.create_dc(hwnd, false);
+        let _ = self.send(hwnd, WM_ERASEBKGND, hdc, 0)?;
+        self.gdi.delete_dc(hdc);
+        let _ = self.send(hwnd, WM_PAINT, 0, 0)?;
+        if let Some(w) = self.user.windows.get_mut(&hwnd) {
+            w.needs_paint = false;
+        }
+        self.paint_depth -= 1;
+        Ok(())
     }
 
     fn send(&mut self, hwnd: u64, msg: u32, wp: u64, lp: u64) -> Result<u64, String> {
-        if hwnd != HWND_DLG || self.dlgproc == 0 { return Ok(0); }
-        let handled = self.call(self.dlgproc, &[hwnd, msg as u64, wp, lp])?;
-        // domyślna obsługa WM_CLOSE w oknie dialogowym
-        if msg == 0x10 && handled as u32 == 0 {
-            self.queue.push_back(Msg { hwnd, msg: 0x111, wp: 2, lp: 0 });
+        let Some(win) = self.user.windows.get(&hwnd).cloned() else { return Ok(0) };
+
+        // Wewnętrzna obsługa komunikatów standardowych kontrolek i ComCtl32
+        match msg {
+            WM_SETTEXT => {
+                let s = self.mem.wstr(lp);
+                if let Some(w) = self.user.windows.get_mut(&hwnd) { w.title = s; }
+                self.refresh();
+                return Ok(1);
+            }
+            WM_GETTEXT => {
+                let s = win.title;
+                let n = self.mem.put_wstr(lp, &s, wp as u32 as usize);
+                return Ok(n as u64);
+            }
+            WM_GETTEXTLENGTH => {
+                return Ok(win.title.encode_utf16().count() as u64);
+            }
+            WM_SETFONT => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) { w.hfont = wp; }
+                return Ok(0);
+            }
+            WM_GETFONT => {
+                return Ok(win.hfont);
+            }
+            BM_GETCHECK => return Ok(if win.checked { 1 } else { 0 }),
+            BM_SETCHECK => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) { w.checked = wp != 0; }
+                self.refresh();
+                return Ok(0);
+            }
+            // LISTBOX
+            LB_ADDSTRING | LB_INSERTSTRING => {
+                let text = self.mem.wstr(lp);
+                let idx = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = w.list_items.len() as u32;
+                    w.list_items.push(ListItem { index: i, cols: vec![text], is_dir: false, selected: false, lparam: 0 });
+                    i as u64
+                } else { 0 };
+                self.refresh();
+                return Ok(idx);
+            }
+            LB_DELETESTRING => {
+                let cnt = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = wp as usize;
+                    if i < w.list_items.len() { w.list_items.remove(i); }
+                    w.list_items.len() as u64
+                } else { 0 };
+                self.refresh();
+                return Ok(cnt);
+            }
+            LB_RESETCONTENT | CB_RESETCONTENT => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.list_items.clear();
+                    w.selected_index = -1;
+                }
+                self.refresh();
+                return Ok(0);
+            }
+            LB_SETCURSEL | CB_SETCURSEL => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.selected_index = wp as i32;
+                }
+                self.refresh();
+                return Ok(wp);
+            }
+            LB_GETCURSEL | CB_GETCURSEL => return Ok(win.selected_index as i64 as u64),
+            LB_GETCOUNT | CB_GETCOUNT | LVM_GETITEMCOUNT => return Ok(win.list_items.len() as u64),
+            LB_GETTEXT | CB_GETLBTEXT => {
+                let s = win.list_items.get(wp as usize)
+                    .and_then(|it| it.cols.first()).cloned().unwrap_or_default();
+                return Ok(self.mem.put_wstr(lp, &s, 1024) as u64);
+            }
+            LB_GETTEXTLEN | CB_GETLBTEXTLEN => {
+                let n = win.list_items.get(wp as usize)
+                    .and_then(|it| it.cols.first()).map_or(0, |s| s.encode_utf16().count());
+                return Ok(n as u64);
+            }
+            CB_ADDSTRING => {
+                let text = self.mem.wstr(lp);
+                let idx = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = w.list_items.len() as u32;
+                    w.list_items.push(ListItem { index: i, cols: vec![text], is_dir: false, selected: false, lparam: 0 });
+                    i as u64
+                } else { 0 };
+                self.refresh();
+                return Ok(idx);
+            }
+            CB_DELETESTRING => {
+                let cnt = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = wp as usize;
+                    if i < w.list_items.len() { w.list_items.remove(i); }
+                    w.list_items.len() as u64
+                } else { 0 };
+                self.refresh();
+                return Ok(cnt);
+            }
+            // ComboBoxEx32 subcontrols
+            0x0406 if win.kind == Kind::ComboBox => { return Ok(hwnd); } // CBEM_GETCOMBOCONTROL
+            0x0407 if win.kind == Kind::ComboBox => { return Ok(hwnd); } // CBEM_GETEDITCONTROL
+            // PROGRESS BAR / TOOLBAR (obie używają WM_USER + 1)
+            WM_USER_1 if win.kind == Kind::Toolbar => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if let Some(b) = w.toolbar_buttons.iter_mut().find(|b| b.id == wp as u32) {
+                        b.enabled = lp & 0xffff != 0;
+                    }
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            WM_USER_1 if win.kind == Kind::Progress => {
+                let lo = (lp & 0xffff) as u32;
+                let hi = ((lp >> 16) & 0xffff) as u32;
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.progress.0 = lo; w.progress.1 = hi.max(lo + 1);
+                }
+                self.refresh();
+                return Ok(0);
+            }
+            PBM_SETRANGE32 => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.progress.0 = wp as u32; w.progress.1 = (lp as u32).max(wp as u32 + 1);
+                }
+                self.refresh();
+                return Ok(0);
+            }
+            PBM_SETPOS => {
+                let old = win.progress.2;
+                if let Some(w) = self.user.windows.get_mut(&hwnd) { w.progress.2 = wp as u32; }
+                self.refresh();
+                return Ok(old as u64);
+            }
+            PBM_DELTAPOS => {
+                let old = win.progress.2;
+                if let Some(w) = self.user.windows.get_mut(&hwnd) { w.progress.2 = w.progress.2.wrapping_add(wp as u32); }
+                self.refresh();
+                return Ok(old as u64);
+            }
+            // TOOLBAR
+            TB_BUTTONSTRUCTSIZE => return Ok(0),
+            TB_BUTTONCOUNT => return Ok(win.toolbar_buttons.len() as u64),
+            TB_ADDSTRINGW => {
+                let s = self.mem.wstr(lp);
+                let idx = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = w.toolbar_strings.len() as u64;
+                    w.toolbar_strings.push(s);
+                    i
+                } else { 0 };
+                return Ok(idx);
+            }
+            TB_ADDBUTTONSW | TB_INSERTBUTTONW => {
+                let count = if msg == TB_INSERTBUTTONW { 1 } else { wp as usize }.min(64);
+                let mut btns = Vec::new();
+                for i in 0..count {
+                    let base = lp + (i as u64) * 32; // TBBUTTON (ARM64 size = 32)
+                    let cmd = self.mem.u32(base + 4);
+                    let fs_state = self.mem.read(base + 8, 1) as u8;
+                    let fs_style = self.mem.read(base + 9, 1) as u8;
+                    let i_str = self.mem.u64(base + 24);
+                    let text = if i_str == INVALID {
+                        String::new()
+                    } else if i_str < 1024 {
+                        win.toolbar_strings.get(i_str as usize).cloned().unwrap_or_default()
+                    } else {
+                        self.mem.wstr(i_str)
+                    };
+                    btns.push(ToolbarBtn {
+                        id: cmd,
+                        text,
+                        enabled: fs_state & 0x04 != 0 || fs_state == 0,
+                        is_separator: fs_style & 0x01 != 0,
+                    });
+                }
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.toolbar_buttons.extend(btns);
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            // STATUSBAR
+            SB_SETPARTS => {
+                let n = (wp as usize).min(16);
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.status_parts.resize(n, String::new());
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            SB_SETTEXTW => {
+                let idx = (wp & 0xff) as usize;
+                let text = self.mem.wstr(lp);
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if idx >= w.status_parts.len() { w.status_parts.resize(idx + 1, String::new()); }
+                    w.status_parts[idx] = text;
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            // LISTVIEW (SysListView32)
+            LVM_SETIMAGELIST => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let old = w.image_lists[(wp as usize).min(2)];
+                    w.image_lists[(wp as usize).min(2)] = lp;
+                    return Ok(old);
+                }
+                return Ok(0);
+            }
+            LVM_GETIMAGELIST => return Ok(win.image_lists[(wp as usize).min(2)]),
+            LVM_SETITEMCOUNT => return Ok(1),
+            0x1036 => return Ok(0), // LVM_SETEXTENDEDLISTVIEWSTYLE
+            0x108E => return Ok(1), // LVM_SETVIEW
+            0x105F => { // LVM_GETCOLUMNW
+                let idx = wp as usize;
+                let Some((title, cx)) = win.list_columns.get(idx).cloned() else { return Ok(0) };
+                if lp != 0 {
+                    let mask = self.mem.u32(lp);
+                    if mask & 0x02 != 0 { self.mem.w32(lp + 8, cx as u32); } // LVCF_WIDTH
+                    if mask & 0x04 != 0 { // LVCF_TEXT
+                        let psz = self.mem.u64(lp + 16);
+                        let cch = self.mem.u32(lp + 24) as usize;
+                        if psz != 0 && cch > 0 { self.mem.put_wstr(psz, &title, cch); }
+                    }
+                    if mask & 0x08 != 0 { self.mem.w32(lp + 28, idx as u32); } // LVCF_SUBITEM
+                }
+                return Ok(1);
+            }
+            0x101C => { // LVM_DELETECOLUMN
+                let idx = wp as usize;
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if idx < w.list_columns.len() {
+                        w.list_columns.remove(idx);
+                        return Ok(1);
+                    }
+                }
+                return Ok(0);
+            }
+            0x1019 | 0x101B => { // LVM_GETCOLUMNWIDTH / LVM_SETCOLUMNWIDTH
+                let idx = wp as usize;
+                if msg == 0x1019 {
+                    return Ok(win.list_columns.get(idx).map_or(120, |c| c.1.max(40)) as u64);
+                }
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if let Some(c) = w.list_columns.get_mut(idx) { c.1 = lp as i32; }
+                }
+                return Ok(1);
+            }
+            LVM_INSERTCOLUMNW => {
+                let psz = self.mem.u64(lp + 16); // LVCOLUMNW.pszText
+                let cx = self.mem.u32(lp + 8) as i32;
+                let title = self.mem.wstr(psz);
+                let idx = if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    let i = (wp as usize).min(w.list_columns.len());
+                    w.list_columns.insert(i, (title, cx));
+                    i as u64
+                } else { 0 };
+                self.refresh();
+                return Ok(idx);
+            }
+            LVM_INSERTITEMW => {
+                                let item_idx = self.mem.u32(lp + 4) as usize;
+                let sub = self.mem.u32(lp + 8) as usize;
+                let psz = self.mem.u64(lp + 24); // LVITEMW.pszText (offset 24 on 64-bit)
+                let lparam = self.mem.u64(lp + 40); // LVITEMW.lParam
+
+                let text = if psz == INVALID { String::new() } else { self.mem.wstr(psz) };
+                let (idx, parent, ctrl_id, ncols) = {
+                    let Some(w) = self.user.windows.get_mut(&hwnd) else { return Ok(0) };
+                    let idx = item_idx.min(w.list_items.len());
+                    let ncols = w.list_columns.len().max(sub + 1);
+                    let mut cols = vec![String::new(); ncols];
+                    cols[sub] = text;
+                    w.list_items.insert(idx, ListItem { index: idx as u32, cols, is_dir: false, selected: false, lparam });
+                    (idx, w.parent, w.id, ncols)
+                };
+                if psz == INVALID && parent != 0 {
+                    // Zapytaj aplikację o prawdziwy tekst wiersza przez LVN_GETDISPINFOW (-177)
+                    self.fetch_lv_dispinfo(hwnd, parent, ctrl_id, idx, lparam, ncols)?;
+                }
+                self.refresh();
+                return Ok(idx as u64);
+            }
+            LVM_SETITEMW | LVM_SETITEMTEXTW => {
+                let item_idx = if msg == LVM_SETITEMTEXTW { wp as usize } else { self.mem.u32(lp + 4) as usize };
+                let sub = self.mem.u32(lp + 8) as usize;
+                let psz = self.mem.u64(lp + 24);
+                let text = if psz == INVALID { String::new() } else { self.mem.wstr(psz) };
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if let Some(it) = w.list_items.get_mut(item_idx) {
+                        if sub >= it.cols.len() { it.cols.resize(sub + 1, String::new()); }
+                        it.cols[sub] = text;
+                    }
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            LVM_GETITEMW => {
+                let idx = self.mem.u32(lp + 4) as usize;
+                let mask = self.mem.u32(lp);
+                if let Some(it) = win.list_items.get(idx) {
+                    if mask & 0x04 != 0 { self.mem.w64(lp + 40, it.lparam); } // LVIF_PARAM
+                    if mask & 0x08 != 0 { self.mem.w32(lp + 12, if it.selected || win.selected_index == idx as i32 { 2 } else { 0 }); }
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            LVM_DELETEALLITEMS => {
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    w.list_items.clear();
+                    w.selected_index = -1;
+                }
+                self.refresh();
+                return Ok(1);
+            }
+            LVM_GETNEXTITEM => {
+                let start = wp as i64;
+                let flags = lp as u32;
+                if flags & 2 != 0 {
+                    // LVNI_SELECTED (następny zaznaczony po `start`)
+                    if win.selected_index >= 0 && (win.selected_index as i64) > start {
+                        return Ok(win.selected_index as u64);
+                    }
+                    return Ok(INVALID);
+                }
+                if flags & 1 != 0 {
+                    // LVNI_FOCUSED
+                    if win.selected_index >= 0 && (win.selected_index as i64) > start {
+                        return Ok(win.selected_index as u64);
+                    }
+                    return Ok(INVALID);
+                }
+                return Ok(INVALID);
+            }
+            0x102C => { // LVM_GETITEMSTATE
+                let selected = win.selected_index >= 0 && wp as i32 == win.selected_index;
+                return Ok(if selected { lp & 0x03 } else { 0 });
+            }
+            0x102B => { // LVM_SETITEMSTATE
+                let state = self.mem.u32(lp + 12);
+                let mask = self.mem.u32(lp + 16);
+                if mask & 2 != 0 {
+                    if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                        if state & 2 != 0 {
+                            w.selected_index = wp as i32;
+                        } else if w.selected_index == wp as i32 {
+                            w.selected_index = -1;
+                        }
+                    }
+                }
+                return Ok(1);
+            }
+            0x1032 => { // LVM_GETSELECTEDCOUNT
+                return Ok(if win.selected_index >= 0 { 1 } else { 0 });
+            }
+            _ => {}
+        }
+
+        if win.wndproc == 0 {
+            if msg == WM_CLOSE {
+                self.queue.push_back(Msg { hwnd, msg: WM_DESTROY, wp: 0, lp: 0 });
+            }
+            return Ok(0);
+        }
+
+        let handled = self.call(win.wndproc, &[hwnd, msg as u64, wp, lp])?;
+        if msg == WM_CLOSE && handled as u32 == 0 {
+            if win.is_dialog {
+                self.queue.push_back(Msg { hwnd, msg: WM_COMMAND, wp: 2, lp: 0 });
+            } else {
+                self.queue.push_back(Msg { hwnd, msg: WM_QUIT, wp: 0, lp: 0 });
+            }
         }
         Ok(handled)
     }
 
-    fn create_dialog(&mut self, a: [u64; 8]) -> Result<u64, String> {
-        let Some((addr, _)) = pe::resource(&mut self.mem, self.img.resources, 5, a[1] as u32) else {
+    fn create_dialog(&mut self, res_id: u32, parent: u64, dlg_proc: u64, init_param: u64) -> Result<u64, String> {
+        let Some((addr, _)) = pe::resource(&mut self.mem, self.img.resources, pe::RT_DIALOG, res_id) else {
             return Ok(0);
         };
-        self.dialog = Some(ui::parse_dialog(&mut self.mem, addr));
-        self.dlgproc = a[3];
-        self.send(HWND_DLG, 0x110, 0, a[4])?;
+        let tmpl = crate::ui::parse_dialog(&mut self.mem, addr);
+        let hwnd = self.user.create_dialog_from_template(&tmpl, parent, dlg_proc);
+        self.send(hwnd, WM_INITDIALOG, 0, init_param)?;
         self.refresh();
-        Ok(HWND_DLG)
+        Ok(hwnd)
+    }
+
+    fn dialog_box_param(&mut self, res_id: u32, parent: u64, dlg_proc: u64, init_param: u64) -> Result<u64, String> {
+        let hwnd = self.create_dialog(res_id, parent, dlg_proc, init_param)?;
+        if hwnd == 0 { return Ok(INVALID); }
+        let msg_buf = self.alloc(48);
+        while self.exit.is_none() {
+            if let Some(res) = self.user.windows.get(&hwnd).and_then(|w| w.dlg_result) {
+                self.user.destroy_window(hwnd);
+                self.release(msg_buf);
+                self.refresh();
+                return Ok(res);
+            }
+            if self.get_message(msg_buf) == 0 { break; }
+            let h = self.mem.u64(msg_buf);
+            let m = self.mem.u32(msg_buf + 8);
+            let wp = self.mem.u64(msg_buf + 16);
+            let lp = self.mem.u64(msg_buf + 24);
+            let _ = self.send(h, m, wp, lp)?;
+        }
+        self.user.destroy_window(hwnd);
+        self.release(msg_buf);
+        self.refresh();
+        Ok(0)
+    }
+
+    fn create_window_ex(&mut self, a: [u64; 8]) -> Result<u64, String> {
+        let ex_style = a[0] as u32;
+        let class_name = if a[1] <= 0xffff {
+            match a[1] as u32 {
+                0x80 => "BUTTON".into(),
+                0x81 => "EDIT".into(),
+                0x82 => "STATIC".into(),
+                0x83 => "LISTBOX".into(),
+                0x85 => "COMBOBOX".into(),
+                n => format!("#{n}"),
+            }
+        } else {
+            self.mem.wstr(a[1])
+        };
+        let title = if a[2] != 0 { self.mem.wstr(a[2]) } else { String::new() };
+        let style = a[3] as u32;
+        let x = a[4] as i32;
+        let y = a[5] as i32;
+        let w = a[6] as i32;
+        let h = a[7] as i32;
+        // Na ARM64 argumenty 9..12 leżą na stosie (sp + 0, sp + 8, sp + 16, sp + 24)
+        let parent = self.mem.u64(self.cpu.sp);
+        let menu_or_id = self.mem.u64(self.cpu.sp + 8);
+        let hinstance = self.mem.u64(self.cpu.sp + 16);
+        let lp_param = self.mem.u64(self.cpu.sp + 24);
+
+        let mut actual_menu = menu_or_id;
+        if parent == 0 && menu_or_id == 0 {
+            if let Some(cls) = self.user.get_class(&class_name).cloned() {
+                if cls.menu_id != 0 {
+                    if let Some(items) = pe::load_menu(&mut self.mem, self.img.resources, cls.menu_id) {
+                        actual_menu = self.user.add_menu(items);
+                    }
+                }
+            }
+        }
+
+        let hwnd = self.user.create_window(
+            ex_style, &class_name, &title, style, x, y, w, h, parent, actual_menu, hinstance, false, 0,
+        );
+        // CREATESTRUCTW na stosie/stercie
+        let cs = self.alloc(80);
+        self.mem.w64(cs, lp_param);
+        self.mem.w64(cs + 8, hinstance);
+        self.mem.w64(cs + 16, actual_menu);
+        self.mem.w64(cs + 24, parent);
+        self.mem.w32(cs + 32, h as u32);
+        self.mem.w32(cs + 36, w as u32);
+        self.mem.w32(cs + 40, y as u32);
+        self.mem.w32(cs + 44, x as u32);
+        self.mem.w32(cs + 48, style);
+        self.mem.w64(cs + 56, a[2]);
+        self.mem.w64(cs + 64, a[1]);
+        self.mem.w32(cs + 72, ex_style);
+
+        let _ = self.send(hwnd, WM_NCCREATE, 0, cs)?;
+        let _ = self.send(hwnd, WM_NCCALCSIZE, 0, cs)?;
+        let create_res = self.send(hwnd, WM_CREATE, 0, cs)?;
+        self.release(cs);
+        if create_res as i64 == -1 {
+            self.user.destroy_window(hwnd);
+            return Ok(0);
+        }
+        let (cw, ch) = self.user.windows.get(&hwnd).map(|w| w.client_size()).unwrap_or((w, h));
+        let sz_lp = ((ch as u32 as u64) << 16) | (cw as u32 as u64 & 0xffff);
+        let _ = self.send(hwnd, WM_SIZE, 0, sz_lp)?;
+        if parent == 0 && (style & user32::WS_VISIBLE != 0) {
+            let _ = self.paint_window(hwnd);
+        }
+        self.refresh();
+        Ok(hwnd)
+    }
+
+    fn register_class_w(&mut self, p: u64, is_ex: bool) -> u64 {
+        if p == 0 { return 0; }
+        let (style, wndproc, cb_cls, cb_wnd, hinst, hicon, hcur, hbr, menu_ptr, name_ptr) = if is_ex {
+            (
+                self.mem.u32(p + 4),
+                self.mem.u64(p + 8),
+                self.mem.u32(p + 16),
+                self.mem.u32(p + 20),
+                self.mem.u64(p + 24),
+                self.mem.u64(p + 32),
+                self.mem.u64(p + 40),
+                self.mem.u64(p + 48),
+                self.mem.u64(p + 56),
+                self.mem.u64(p + 64),
+            )
+        } else {
+            (
+                self.mem.u32(p),
+                self.mem.u64(p + 8),
+                self.mem.u32(p + 16),
+                self.mem.u32(p + 20),
+                self.mem.u64(p + 24),
+                self.mem.u64(p + 32),
+                self.mem.u64(p + 40),
+                self.mem.u64(p + 48),
+                self.mem.u64(p + 56),
+                self.mem.u64(p + 64),
+            )
+        };
+        let name = self.mem.wstr(name_ptr);
+        let (menu_id, menu_name) = self.str_or_int_res(menu_ptr);
+        self.user.register_class(WndClass {
+            name,
+            style,
+            wndproc,
+            cb_cls_extra: cb_cls,
+            cb_wnd_extra: cb_wnd,
+            hinstance: hinst,
+            hicon,
+            hcursor: hcur,
+            hbrush: hbr,
+            menu_id: menu_id.unwrap_or(0),
+            menu_name: menu_name.unwrap_or_default(),
+        })
     }
 
     fn write_msg(&mut self, p: u64, m: &Msg) {
@@ -374,28 +1168,89 @@ impl<'a> Machine<'a> {
         self.mem.w64(p + 24, m.lp);
     }
 
-    fn get_message(&mut self, p: u64) -> u64 {
-        if self.queue.is_empty() {
-            let Some(d) = &self.dialog else { return 0 };
-            match self.host.wait_event(d) {
-                Event::Click { id, edits } => {
-                    for (eid, text) in edits {
-                        if let Some(c) = self.control(eid as u64) {
-                            if c.kind == Kind::Edit { c.text = text; }
+    fn refresh_virtual_listviews(&mut self, top: u64) {
+        let mut todo = Vec::new();
+        let mut stack = vec![top];
+        while let Some(h) = stack.pop() {
+            if let Some(w) = self.user.windows.get(&h) {
+                if w.kind == Kind::ListView {
+                    let ncols = w.list_columns.len().max(1);
+                    for (i, it) in w.list_items.iter().enumerate() {
+                        if it.cols.first().is_none_or(|c| c.is_empty()) {
+                            todo.push((h, w.parent, w.id, i, it.lparam, ncols));
                         }
                     }
-                    let lp = self.id_to_hwnd(id as u64);
-                    self.queue.push_back(Msg { hwnd: HWND_DLG, msg: 0x111, wp: id as u64, lp });
                 }
-                Event::Close => self.queue.push_back(Msg { hwnd: HWND_DLG, msg: 0x10, wp: 0, lp: 0 }),
+                stack.extend(&w.children);
+            }
+        }
+        for (lv, parent, ctrl_id, idx, lparam, ncols) in todo {
+            if parent != 0 {
+                let _ = self.fetch_lv_dispinfo(lv, parent, ctrl_id, idx, lparam, ncols);
+            }
+        }
+    }
+
+    fn get_message(&mut self, p: u64) -> u64 {
+        if self.queue.is_empty() {
+            let Some(top) = self.user.active_top() else { return 0 };
+            self.refresh_virtual_listviews(top);
+            let Some(mut d) = self.user.snapshot(top) else { return 0 };
+            fill_toolbar_labels_from_menu(&mut d);
+            if let Some(fb) = self.user.active_framebuffer() {
+                self.host.framebuffer(fb.w, fb.h, &fb.pixels);
+            }
+            match self.host.wait_event(&d) {
+                Event::Click { id, edits } => {
+                    for (eid, text) in edits {
+                        if let Some(ch) = self.user.find_child_by_id(top, eid) {
+                            if let Some(w) = self.user.windows.get_mut(&ch) {
+                                if w.kind == Kind::Edit { w.title = text; }
+                            }
+                        }
+                    }
+                    let lp = self.user.find_child_by_id(top, id).unwrap_or(0);
+                    self.queue.push_back(Msg { hwnd: top, msg: WM_COMMAND, wp: id as u64, lp });
+                }
+                Event::Menu { id } => {
+                    self.queue.push_back(Msg { hwnd: top, msg: WM_COMMAND, wp: id as u64, lp: 0 });
+                }
+                Event::Select { id, index } => {
+                    if let Some(ch) = self.user.find_child_by_id(top, id) {
+                        if let Some(w) = self.user.windows.get_mut(&ch) {
+                            w.selected_index = index;
+                            for it in &mut w.list_items { it.selected = it.index as i32 == index; }
+                        }
+                        self.queue.push_back(Msg { hwnd: top, msg: WM_COMMAND, wp: ((1u64) << 16) | id as u64, lp: ch });
+                    }
+                }
+                Event::Activate { id, index } => {
+                    if let Some(ch) = self.user.find_child_by_id(top, id) {
+                        if let Some(w) = self.user.windows.get_mut(&ch) {
+                            w.selected_index = index;
+                        }
+                        // LVN_ITEMACTIVATE (-114) i NM_DBLCLK (-3) do rodzica kontrolki
+                        let parent = self.user.windows.get(&ch).map_or(top, |w| if w.parent != 0 { w.parent } else { top });
+                        let nmhdr = self.alloc(64);
+                        self.mem.w64(nmhdr, ch);
+                        self.mem.w64(nmhdr + 8, id as u64);
+                        self.mem.w32(nmhdr + 16, (-114i32) as u32); // LVN_ITEMACTIVATE
+                        self.mem.w32(nmhdr + 24, index as u32);     // NMITEMACTIVATE.iItem
+                        self.queue.push_back(Msg { hwnd: parent, msg: WM_NOTIFY, wp: id as u64, lp: nmhdr });
+                    }
+                }
+                Event::Key { vk } => {
+                    self.queue.push_back(Msg { hwnd: top, msg: WM_KEYDOWN, wp: vk as u64, lp: 0 });
+                }
+                Event::Close => self.queue.push_back(Msg { hwnd: top, msg: WM_CLOSE, wp: 0, lp: 0 }),
                 Event::Quit => {
-                    self.exit = Some(1);
+                    self.exit = Some(0);
                     return 0;
                 }
             }
         }
         match self.queue.pop_front() {
-            Some(m) if m.msg != 0x12 => {
+            Some(m) if m.msg != WM_QUIT => {
                 self.write_msg(p, &m);
                 1
             }
@@ -423,9 +1278,26 @@ impl<'a> Machine<'a> {
         0
     }
 
-    fn api(&mut self, name: &str, a: [u64; 8]) -> Result<u64, String> {
+    fn write_rect(&mut self, p: u64, l: i32, t: i32, r: i32, b: i32) {
+        if p == 0 { return; }
+        self.mem.w32(p, l as u32);
+        self.mem.w32(p + 4, t as u32);
+        self.mem.w32(p + 8, r as u32);
+        self.mem.w32(p + 12, b as u32);
+    }
+
+    fn read_rect(&mut self, p: u64) -> (i32, i32, i32, i32) {
+        (
+            self.mem.u32(p) as i32,
+            self.mem.u32(p + 4) as i32,
+            self.mem.u32(p + 8) as i32,
+            self.mem.u32(p + 12) as i32,
+        )
+    }
+
+    fn api(&mut self, dll: &str, name: &str, a: [u64; 8]) -> Result<u64, String> {
         Ok(match name {
-            // ---- proces ----
+            // ---- proces i wątki ----
             "ExitProcess" | "TerminateProcess" => {
                 self.exit = Some(if name == "ExitProcess" { a[0] } else { a[1] } as u32);
                 0
@@ -434,6 +1306,28 @@ impl<'a> Machine<'a> {
             "GetCommandLineA" => self.static_strings["cmda"],
             "GetEnvironmentStringsW" => self.static_strings["env"],
             "FreeEnvironmentStringsW" => 1,
+            "ExpandEnvironmentStringsW" => {
+                let s = self.mem.wstr(a[0])
+                    .replace("%SystemRoot%", "C:\\Windows")
+                    .replace("%WINDIR%", "C:\\Windows")
+                    .replace("%TEMP%", "C:\\Temp")
+                    .replace("%TMP%", "C:\\Temp")
+                    .replace("%ProgramFiles%", "C:\\Program Files");
+                let len = s.encode_utf16().count() + 1;
+                if a[1] != 0 && a[2] as u32 != 0 {
+                    self.mem.put_wstr(a[1], &s, a[2] as u32 as usize);
+                }
+                len as u64
+            }
+            "ExpandEnvironmentStringsA" => {
+                let s = self.cstr(a[0])
+                    .replace("%SystemRoot%", "C:\\Windows")
+                    .replace("%WINDIR%", "C:\\Windows");
+                if a[1] != 0 && a[2] as u32 != 0 {
+                    self.put_cstr(a[1], &s, a[2] as u32 as usize);
+                }
+                (s.len() + 1) as u64
+            }
             "GetStartupInfoW" => {
                 self.mem.fill(a[0], 104, 0);
                 self.mem.w32(a[0], 104);
@@ -442,42 +1336,118 @@ impl<'a> Machine<'a> {
             "GetCurrentProcess" => INVALID,
             "GetCurrentProcessId" => 1000,
             "GetCurrentThreadId" => 1001,
-            "GetModuleHandleW" => if a[0] == 0 { BASE } else { 0 },
+            "OpenProcess" => INVALID,
+            "SetPriorityClass" => 1,
+            "Sleep" => 0,
+            "EncodePointer" | "DecodePointer" => a[0],
+            "GetModuleHandleW" => {
+                if a[0] == 0 {
+                    BASE
+                } else {
+                    let s = self.mem.wstr(a[0]).to_ascii_lowercase();
+                    self.loaded_modules.get(&s).copied().unwrap_or(0)
+                }
+            }
+            "GetModuleHandleA" => {
+                if a[0] == 0 {
+                    BASE
+                } else {
+                    let s = self.cstr(a[0]).to_ascii_lowercase();
+                    self.loaded_modules.get(&s).copied().unwrap_or(0)
+                }
+            }
             "GetModuleHandleExW" => {
-                self.mem.w64(a[2], BASE);
+                if a[2] != 0 { self.mem.w64(a[2], BASE); }
                 1
             }
             "GetModuleFileNameW" => {
                 let s = self.exe_win.clone();
                 self.mem.put_wstr(a[1], &s, a[2] as u32 as usize) as u64
             }
-            "LoadLibraryW" | "LoadLibraryExW" => self.fail(126, 0),
+            "LoadLibraryW" | "LoadLibraryExW" => {
+                let s = self.mem.wstr(a[0]).to_ascii_lowercase();
+                if s.is_empty() { return Ok(self.fail(126, 0)); }
+                let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
+                if matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll") {
+                    let h = *self.loaded_modules.entry(short).or_insert_with(|| {
+                        self.next_module += 0x1_0000;
+                        self.next_module
+                    });
+                    h
+                } else {
+                    self.fail(126, 0)
+                }
+            }
+            "LoadLibraryExA" => {
+                let s = self.cstr(a[0]).to_ascii_lowercase();
+                let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
+                if matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll") {
+                    *self.loaded_modules.entry(short).or_insert_with(|| {
+                        self.next_module += 0x1_0000;
+                        self.next_module
+                    })
+                } else {
+                    self.fail(126, 0)
+                }
+            }
             "GetProcAddress" => self.fail(127, 0),
             "FreeLibrary" => 1,
             "GetLastError" => self.last_error as u64,
-            "SetLastError" => {
-                self.last_error = a[0] as u32;
-                0
-            }
+            "SetLastError" => { self.last_error = a[0] as u32; 0 }
             "SetUnhandledExceptionFilter" => 0,
             "IsProcessorFeaturePresent" => 0,
             "IsDebuggerPresent" => 0,
             "RtlUnwindEx" => return Err("program zgłosił wyjątek (SEH nie jest obsługiwany)".into()),
+            "RtlLookupFunctionEntry" | "RtlPcToFileHeader" => 0,
+            "RaiseException" => return Err(format!("program zgłosił wyjątek {:#x}", a[0] as u32)),
             "GetVersion" => (19045u64 << 16) | 10,
             "VerSetConditionMask" => a[0],
             "VerifyVersionInfoW" => 1,
-            "InitializeSListHead" => {
-                self.mem.fill(a[0], 16, 0);
+            "GetSystemInfo" => {
+                if a[0] != 0 {
+                    self.mem.fill(a[0], 48, 0);
+                    self.mem.w16(a[0], 12); // PROCESSOR_ARCHITECTURE_ARM64
+                    self.mem.w32(a[0] + 4, 4096); // dwPageSize
+                    self.mem.w64(a[0] + 8, BASE);
+                    self.mem.w64(a[0] + 16, HEAP_END);
+                    self.mem.w32(a[0] + 32, 4); // dwNumberOfProcessors
+                    self.mem.w32(a[0] + 36, 4096); // dwAllocationGranularity
+                }
                 0
             }
+            "GlobalMemoryStatusEx" => {
+                if a[0] != 0 {
+                    let len = self.mem.u32(a[0]).min(64);
+                    self.mem.fill(a[0], len as usize, 0);
+                    self.mem.w32(a[0], 64);
+                    self.mem.w32(a[0] + 4, 40);
+                    self.mem.w64(a[0] + 8, 2u64 << 30);
+                    self.mem.w64(a[0] + 16, 1u64 << 30);
+                }
+                1
+            }
+            "GetSystemDefaultLangID" | "GetUserDefaultLangID" => 0x0409,
+            "GetLargePageMinimum" => 0,
+            "InitializeSListHead" => { self.mem.fill(a[0], 16, 0); 0 }
+            "InitializeCriticalSection" => { self.mem.fill(a[0], 40, 0); 0 }
             "InitializeCriticalSectionAndSpinCount" | "InitializeCriticalSectionEx" => {
                 self.mem.fill(a[0], 40, 0);
                 1
             }
             "EnterCriticalSection" | "LeaveCriticalSection" | "DeleteCriticalSection" => 0,
+            "CreateEventW" => self.add_handle(Handle::Event { signaled: a[2] != 0 }),
+            "SetEvent" => {
+                if let Some(Handle::Event { signaled }) = self.handles.get_mut(&a[0]) { *signaled = true; }
+                1
+            }
+            "WaitForSingleObject" | "WaitForMultipleObjects" => 0, // WAIT_OBJECT_0
+            "CreateThread" => { self.last_error = 5; 0 }
+            "ExitThread" | "FreeLibraryAndExitThread" => { self.exit = Some(a[0] as u32); 0 }
+            "CreateToolhelp32Snapshot" => self.add_handle(Handle::Snapshot),
+            "Process32FirstW" | "Process32NextW" => 0,
             "TlsAlloc" | "FlsAlloc" => {
                 let k = (1..self.tls.len()).find(|&k| self.tls[k] == 0).unwrap_or(0);
-                self.tls[k] = INVALID; // zajęte, wartość jeszcze nieustawiona
+                self.tls[k] = INVALID;
                 k as u64
             }
             "TlsGetValue" | "FlsGetValue" => {
@@ -496,24 +1466,75 @@ impl<'a> Machine<'a> {
             "GetProcessHeap" => 0x5000,
             "HeapAlloc" => self.alloc(a[2]),
             "HeapReAlloc" => self.realloc(a[2], a[3]),
-            "HeapFree" => {
-                self.release(a[2]);
-                1
-            }
+            "HeapFree" => { self.release(a[2]); 1 }
             "HeapSize" => self.sizes.get(&a[2]).copied().unwrap_or(INVALID),
-            "LocalFree" => {
-                self.release(a[0]);
-                0
+            "GlobalAlloc" => self.alloc(a[1]),
+            "GlobalFree" | "LocalFree" => { self.release(a[0]); 0 }
+            "GlobalLock" => a[0],
+            "GlobalUnlock" => 1,
+            "GlobalSize" => self.sizes.get(&a[0]).copied().unwrap_or(0),
+            "VirtualAlloc" => if a[0] != 0 { a[0] } else { self.alloc(a[1]) },
+            "VirtualFree" => { if a[2] & 0x8000 != 0 { self.release(a[0]); } 1 }
+            "VirtualProtect" => { if a[3] != 0 { self.mem.w32(a[3], 0x40); } 1 }
+            "VirtualQuery" => {
+                if a[1] != 0 {
+                    self.mem.fill(a[1], 48, 0);
+                    self.mem.w64(a[1], a[0] & !0xfff);
+                    self.mem.w64(a[1] + 24, 0x10000);
+                    self.mem.w32(a[1] + 32, 0x1000);
+                    self.mem.w32(a[1] + 36, 0x04);
+                }
+                48
             }
+            "CreateFileMappingW" => self.add_handle(Handle::Mapping),
+            "MapViewOfFile" => self.alloc(1024 * 64),
+            "UnmapViewOfFile" => 1,
+            // ---- zasoby PE ----
+            "FindResourceW" => {
+                let (tid, tname) = self.str_or_int_res(a[2]);
+                let (nid, nname) = self.str_or_int_res(a[1]);
+                pe::resource_ex(&mut self.mem, self.img.resources, tid, tname.as_deref(), nid, nname.as_deref())
+                    .map(|(addr, sz)| (addr << 0) | ((sz as u64) & 0))
+                    .map(|addr| {
+                        let res = self.alloc(16);
+                        let sz = pe::resource_ex(&mut self.mem, self.img.resources, tid, tname.as_deref(), nid, nname.as_deref())
+                            .map_or(0, |(_, s)| s);
+                        self.mem.w64(res, addr);
+                        self.mem.w32(res + 8, sz);
+                        res
+                    })
+                    .unwrap_or(0)
+            }
+            "LoadResource" => if a[1] != 0 { self.mem.u64(a[1]) } else { 0 },
+            "LockResource" => a[0],
+            "SizeofResource" => if a[1] != 0 { self.mem.u32(a[1] + 8) as u64 } else { 0 },
             // ---- czas ----
-            "QueryPerformanceCounter" => {
-                self.mem.w64(a[0], self.cpu.count);
-                1
-            }
+            "QueryPerformanceCounter" => { self.mem.w64(a[0], self.cpu.count); 1 }
+            "GetTickCount" | "GetTickCount64" => self.start_instant.elapsed().as_millis() as u64,
             "GetSystemTimeAsFileTime" => {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
                 self.mem.w64(a[0], (t.as_nanos() / 100) as u64 + 116_444_736_000_000_000);
                 0
+            }
+            "FileTimeToLocalFileTime" => { if a[1] != 0 { let v = self.mem.u64(a[0]); self.mem.w64(a[1], v); } 1 }
+            "FileTimeToSystemTime" => {
+                if a[1] != 0 {
+                    self.mem.fill(a[1], 16, 0);
+                    self.mem.w16(a[1], 2026);
+                    self.mem.w16(a[1] + 2, 1);
+                    self.mem.w16(a[1] + 6, 1);
+                }
+                1
+            }
+            "FileTimeToDosDateTime" => {
+                if a[1] != 0 { self.mem.w16(a[1], 0x5C21); }
+                if a[2] != 0 { self.mem.w16(a[2], 0); }
+                1
+            }
+            "CompareFileTime" => {
+                let x = self.mem.u64(a[0]);
+                let y = self.mem.u64(a[1]);
+                if x < y { INVALID } else if x > y { 1 } else { 0 }
             }
             // ---- teksty ----
             "lstrlenW" => self.mem.wstr(a[0]).encode_utf16().count() as u64,
@@ -523,8 +1544,16 @@ impl<'a> Machine<'a> {
                 self.mem.put_wstr(at, &s, 32768);
                 a[0]
             }
-            "GetACP" | "GetOEMCP" => 65001,
-            "GetConsoleOutputCP" => 65001,
+            "CharUpperW" => {
+                if a[0] <= 0xffff {
+                    (a[0] as u8 as char).to_ascii_uppercase() as u64
+                } else {
+                    let s = self.mem.wstr(a[0]).to_uppercase();
+                    self.mem.put_wstr(a[0], &s, s.encode_utf16().count() + 1);
+                    a[0]
+                }
+            }
+            "GetACP" | "GetOEMCP" | "GetConsoleOutputCP" => 65001,
             "IsValidCodePage" => 1,
             "GetCPInfo" => {
                 self.mem.fill(a[1], 18, 0);
@@ -635,9 +1664,36 @@ impl<'a> Machine<'a> {
                 }
                 None => self.fail(ERR_ACCESS_DENIED, 0),
             },
-            "CloseHandle" | "FindClose" => self.handles.remove(&a[0]).is_some() as u64,
-            "FlushFileBuffers" => 1,
-            "SetFileTime" | "SetFileAttributesW" => 1,
+            "GetFileSize" => {
+                let sz = match self.handles.get(&a[0]) {
+                    Some(Handle::File(f)) => f.metadata().map(|m| m.len()).ok(),
+                    _ => None,
+                };
+                match sz {
+                    Some(len) => {
+                        if a[1] != 0 { self.mem.w32(a[1], (len >> 32) as u32); }
+                        len & 0xffff_ffff
+                    }
+                    None => INVALID & 0xffff_ffff,
+                }
+            }
+            "GetFileInformationByHandle" => {
+                let meta = match self.handles.get(&a[0]) {
+                    Some(Handle::File(f)) => f.metadata().ok(),
+                    _ => None,
+                };
+                if let Some(m) = meta {
+                    self.mem.fill(a[1], 52, 0);
+                    self.mem.w32(a[1], if m.is_dir() { 0x10 } else { 0x80 });
+                    self.mem.w32(a[1] + 32, (m.len() >> 32) as u32);
+                    self.mem.w32(a[1] + 36, m.len() as u32);
+                    self.mem.w32(a[1] + 40, 1);
+                    1
+                } else { 0 }
+            }
+            "SetEndOfFile" => 1,
+            "CloseHandle" | "FindClose" | "FindCloseChangeNotification" => self.handles.remove(&a[0]).is_some() as u64,
+            "FlushFileBuffers" | "SetFileTime" | "SetFileAttributesW" => 1,
             "GetFileType" => match self.handles.get(&a[0]) {
                 Some(Handle::File(_)) => 1,
                 _ => 2,
@@ -659,6 +1715,13 @@ impl<'a> Machine<'a> {
                     Err(e) => self.io_fail(e, 0),
                 }
             }
+            "RemoveDirectoryW" => {
+                let (_, p) = self.path(a[0]);
+                match std::fs::remove_dir(p) {
+                    Ok(()) => 1,
+                    Err(e) => self.io_fail(e, 0),
+                }
+            }
             "DeleteFileW" => {
                 let (_, p) = self.path(a[0]);
                 if p == self.exe_host { return Ok(self.fail(ERR_ACCESS_DENIED, 0)); }
@@ -667,15 +1730,32 @@ impl<'a> Machine<'a> {
                     Err(e) => self.io_fail(e, 0),
                 }
             }
-            "MoveFileExW" => {
+            "MoveFileW" | "MoveFileExW" | "MoveFileWithProgressW" => {
                 let (_, from) = self.path(a[0]);
-                if a[1] == 0 || from == self.exe_host { return Ok(1); } // usunięcie po restarcie: pomijamy
+                if a[1] == 0 || from == self.exe_host { return Ok(1); }
                 let (_, to) = self.path(a[1]);
                 match std::fs::rename(from, to) {
                     Ok(()) => 1,
                     Err(e) => self.io_fail(e, 0),
                 }
             }
+            "CopyFileExW" => {
+                let (_, from) = self.path(a[0]);
+                let (_, to) = self.path(a[1]);
+                match std::fs::copy(from, to) {
+                    Ok(_) => 1,
+                    Err(e) => self.io_fail(e, 0),
+                }
+            }
+            "CreateHardLinkW" => {
+                let (_, to) = self.path(a[0]);
+                let (_, from) = self.path(a[1]);
+                match std::fs::hard_link(from, to) {
+                    Ok(()) => 1,
+                    Err(e) => self.io_fail(e, 0),
+                }
+            }
+            "FindFirstFileW" => self.find_first(a[0], a[1]),
             "FindFirstFileExW" => self.find_first(a[0], a[2]),
             "FindNextFileW" => {
                 let next = match self.handles.get_mut(&a[0]) {
@@ -683,44 +1763,110 @@ impl<'a> Machine<'a> {
                     _ => None,
                 };
                 match next {
-                    Some(e) => {
-                        self.find_data(a[1], e);
-                        1
-                    }
+                    Some(e) => { self.find_data(a[1], e); 1 }
                     None => self.fail(ERR_NO_MORE_FILES, 0),
                 }
             }
+            "FindFirstStreamW" | "FindNextStreamW" => self.fail(ERR_NO_MORE_FILES, if name == "FindFirstStreamW" { INVALID } else { 0 }),
+            "FindFirstChangeNotificationW" => INVALID,
+            "FindNextChangeNotification" => 0,
             "GetSystemDirectoryW" => self.mem.put_wstr(a[0], "C:\\Windows\\System32", a[1] as u32 as usize) as u64,
+            "GetWindowsDirectoryW" => self.mem.put_wstr(a[0], "C:\\Windows", a[1] as u32 as usize) as u64,
+            "GetTempPathW" => self.mem.put_wstr(a[1], "C:\\Temp\\", a[0] as u32 as usize) as u64,
+            "GetCurrentDirectoryW" => {
+                let c = self.cwd.clone();
+                self.mem.put_wstr(a[1], &c, a[0] as u32 as usize) as u64
+            }
+            "GetLogicalDriveStringsW" => {
+                if a[0] as u32 >= 4 && a[1] != 0 {
+                    for (i, ch) in "C:\\\0\0".encode_utf16().enumerate() {
+                        self.mem.w16(a[1] + 2 * i as u64, ch);
+                    }
+                }
+                4
+            }
+            "GetDriveTypeW" => 3, // DRIVE_FIXED
+            "GetDiskFreeSpaceW" => {
+                if a[1] != 0 { self.mem.w32(a[1], 8); }
+                if a[2] != 0 { self.mem.w32(a[2], 512); }
+                if a[3] != 0 { self.mem.w32(a[3], 1024 * 256); }
+                if a[4] != 0 { self.mem.w32(a[4], 1024 * 512); }
+                1
+            }
+            "GetDiskFreeSpaceExW" => {
+                if a[1] != 0 { self.mem.w64(a[1], 4u64 << 30); }
+                if a[2] != 0 { self.mem.w64(a[2], 8u64 << 30); }
+                if a[3] != 0 { self.mem.w64(a[3], 4u64 << 30); }
+                1
+            }
+            "GetVolumeInformationW" => {
+                if a[1] != 0 { self.mem.put_wstr(a[1], "WinLite", a[2] as u32 as usize); }
+                if a[3] != 0 { self.mem.w32(a[3], 0x1234_5678); }
+                if a[4] != 0 { self.mem.w32(a[4], 255); }
+                if a[6] != 0 { self.mem.put_wstr(a[6], "NTFS", a[7] as u32 as usize); }
+                1
+            }
+            "GetCompressedFileSizeW" => {
+                let (_, p) = self.path(a[0]);
+                match std::fs::metadata(p) {
+                    Ok(m) => {
+                        if a[1] != 0 { self.mem.w32(a[1], (m.len() >> 32) as u32); }
+                        m.len() & 0xffff_ffff
+                    }
+                    Err(e) => self.io_fail(e, 0xffff_ffff),
+                }
+            }
+            "DeviceIoControl" => 0,
+            "CreateProcessW" => self.fail(ERR_FILE_NOT_FOUND, 0),
             // ---- powłoka i COM ----
-            "SHGetFolderPathW" => {
-                let s = match a[1] & 0xff {
+            "SHGetFolderPathW" | "SHGetSpecialFolderPathW" => {
+                let csidl = if name == "SHGetFolderPathW" { a[1] } else { a[2] };
+                let out = if name == "SHGetFolderPathW" { a[4] } else { a[1] };
+                let s = match csidl & 0xff {
                     0x26 | 0x2a => "C:\\Program Files",
                     0x02 | 0x17 => "C:\\Users\\Public\\Start Menu\\Programs",
+                    0x00 | 0x10 | 0x19 => "C:\\Users\\Public\\Desktop",
+                    0x05 => "C:\\Users\\Public\\Documents",
                     _ => "C:\\Users\\Public",
                 };
-                self.mem.put_wstr(a[4], s, 260);
-                0
+                self.mem.put_wstr(out, s, 260);
+                if name == "SHGetFolderPathW" { 0 } else { 1 }
             }
-            "SHBrowseForFolderW" => 0,
-            "SHGetPathFromIDListW" => 0,
-            "CoInitialize" => 0,
+            "SHGetSpecialFolderLocation" => { if a[2] != 0 { self.mem.w64(a[2], 0); } 0x8000_4005 }
+            "SHGetDesktopFolder" => { if a[0] != 0 { self.mem.w64(a[0], 0); } 0x8000_4005 }
+            "SHBrowseForFolderW" | "SHGetPathFromIDListW" | "SHGetPathFromIDListEx" => 0,
+            "SHGetFileInfoW" => 0,
+            "SHChangeNotify" | "SHFileOperationW" => 0,
+            "ShellExecuteW" | "ShellExecuteExW" => 0,
+            "ExtractIconExW" => 0,
+            "CoInitialize" | "OleInitialize" | "CoUninitialize" | "OleUninitialize" => 0,
+            "CoTaskMemAlloc" => self.alloc(a[0]),
+            "CoTaskMemFree" => { self.release(a[0]); 0 }
+            "ReleaseStgMedium" | "RegisterDragDrop" | "RevokeDragDrop" | "DoDragDrop" => 0,
             "CoCreateInstance" => {
-                self.mem.w64(a[4], 0);
-                0x8004_0154 // REGDB_E_CLASSNOTREG: skróty w menu Start są pomijane
+                if a[4] != 0 { self.mem.w64(a[4], 0); }
+                0x8004_0154 // REGDB_E_CLASSNOTREG
             }
-            // ---- rejestr (w pamięci) ----
+            // ---- rejestr i bezpieczeństwo ----
             "RegOpenKeyExW" => {
                 let p = self.reg_path(a[0], a[1]);
                 let prefix = format!("{p}\\");
                 if self.registry.keys().any(|k| k.starts_with(&prefix)) { self.reg_open(p, a[4]) } else { 2 }
             }
+            "RegOpenKeyExA" => {
+                let base = self.reg_keys.get(&a[0]).cloned().unwrap_or_else(|| format!("{:x}", a[0] as u32));
+                let sub = self.cstr(a[1]);
+                let p = format!("{base}\\{sub}").to_lowercase();
+                let prefix = format!("{p}\\");
+                if self.registry.keys().any(|k| k.starts_with(&prefix)) { self.reg_open(p, a[4]) } else { 2 }
+            }
             "RegCreateKeyExW" => {
                 let p = self.reg_path(a[0], a[1]);
-                self.reg_open(p, a[7])
+                if a[7] != 0 { self.reg_open(p, a[7]) } else { 0 }
             }
             "RegSetValueExW" => {
                 let key = self.reg_path(a[0], a[1]);
-                let data = self.mem.bytes(a[4], (a[5] as u32 as usize).min(1 << 20)).to_vec();
+                let data = if a[4] != 0 { self.mem.bytes(a[4], (a[5] as u32 as usize).min(1 << 20)).to_vec() } else { Vec::new() };
                 self.registry.insert(key, (a[3] as u32, data));
                 0
             }
@@ -739,68 +1885,825 @@ impl<'a> Machine<'a> {
                     None => 2,
                 }
             }
+            "RegQueryValueExA" => 2,
+            "RegDeleteValueW" | "RegDeleteKeyW" | "RegDeleteKeyExW" => 2,
+            "RegEnumKeyExW" => 259, // ERROR_NO_MORE_ITEMS
             "RegCloseKey" => 0,
-            "OpenProcessToken" => {
-                self.mem.w64(a[2], 0x200);
+            "GetUserNameW" => {
+                let cap = self.mem.u32(a[1]) as usize; let n = self.mem.put_wstr(a[0], "User", cap);
+                if a[1] != 0 { self.mem.w32(a[1], (n + 1) as u32); }
                 1
             }
-            "LookupPrivilegeValueW" | "AdjustTokenPrivileges" => 1,
-            // ---- okna ----
-            "CreateDialogParamW" => self.create_dialog(a)?,
-            "DestroyWindow" => {
-                if a[0] == HWND_DLG {
-                    self.dialog = None;
-                    self.queue.clear();
+            "OpenProcessToken" => { if a[2] != 0 { self.mem.w64(a[2], 0x200); } 1 }
+            "LookupPrivilegeValueW" | "AdjustTokenPrivileges" | "LookupAccountNameW" => 1,
+            "GetFileSecurityW" | "SetFileSecurityW" | "LsaOpenPolicy" | "LsaClose" | "LsaAddAccountRights" => 0,
+            // ---- COMCTL32 ----
+            "InitCommonControlsEx" | "#17" => 1,
+            "ImageList_Create" => self.user.create_image_list(a[0] as i32, a[1] as i32),
+            "ImageList_Destroy" => self.user.image_lists.remove(&a[0]).is_some() as u64,
+            "ImageList_AddMasked" | "ImageList_ReplaceIcon" => {
+                let idx = if let Some(il) = self.user.image_lists.get_mut(&a[0]) {
+                    let i = il.count; il.count += 1; i as u64
+                } else { 0 };
+                idx
+            }
+            "ImageList_GetImageCount" => self.user.image_lists.get(&a[0]).map_or(0, |il| il.count as u64),
+            "CreateStatusWindowW" => {
+                let title = self.mem.wstr(a[1]);
+                self.user.create_window(0, "msctls_statusbar32", &title, a[0] as u32, 0, 0, 0, 22, a[2], a[3], 0, false, 0)
+            }
+            "CreateToolbarEx" => {
+                self.user.create_window(0, "ToolbarWindow32", "", a[1] as u32, 0, 0, 0, 28, a[0], a[2], 0, false, 0)
+            }
+            "PropertySheetW" => 0,
+            // ---- COMDLG32 ----
+            "GetOpenFileNameW" | "GetSaveFileNameW" | "CommDlgExtendedError" => 0,
+            // ---- USER32: klasy i okna ----
+            "RegisterClassW" => self.register_class_w(a[0], false),
+            "RegisterClassExW" => self.register_class_w(a[0], true),
+            "GetClassInfoW" => {
+                let name = if a[1] <= 0xffff { format!("#{}", a[1]) } else { self.mem.wstr(a[1]) };
+                if let Some(cls) = self.user.get_class(&name).cloned() {
+                    if a[2] != 0 {
+                        self.mem.fill(a[2], 72, 0);
+                        self.mem.w32(a[2], cls.style);
+                        self.mem.w64(a[2] + 8, cls.wndproc);
+                        self.mem.w64(a[2] + 48, cls.hbrush);
+                    }
+                    1
+                } else { 0 }
+            }
+            "CreateWindowExW" => self.create_window_ex(a)?,
+            "DefWindowProcW" => match a[1] as u32 {
+                WM_CLOSE => { self.queue.push_back(Msg { hwnd: a[0], msg: WM_DESTROY, wp: 0, lp: 0 }); 0 }
+                WM_DESTROY => { self.user.destroy_window(a[0]); 0 }
+                WM_NCCREATE | WM_ERASEBKGND => 1,
+                _ => 0,
+            },
+            "CallWindowProcW" => if a[0] != 0 { self.call(a[0], &[a[1], a[2], a[3], a[4]])? } else { 0 },
+            "CreateDialogParamW" => self.create_dialog(a[1] as u32, a[2], a[3], a[4])?,
+            "DialogBoxParamW" => self.dialog_box_param(a[1] as u32, a[2], a[3], a[4])?,
+            "EndDialog" => {
+                if let Some(w) = self.user.windows.get_mut(&a[0]) {
+                    w.dlg_result = Some(a[1]);
                 }
                 1
             }
-            "GetDlgItem" => self.id_to_hwnd(a[1]),
+            "DestroyWindow" => {
+                let _ = self.send(a[0], WM_DESTROY, 0, 0);
+                let _ = self.send(a[0], WM_NCDESTROY, 0, 0);
+                self.user.destroy_window(a[0]);
+                self.queue.clear();
+                self.refresh();
+                1
+            }
+            "GetDlgItem" => self.user.find_child_by_id(a[0], a[1] as u32).unwrap_or(0),
             "SetDlgItemTextW" => {
                 let s = self.mem.wstr(a[2]);
-                if let Some(c) = self.control(a[1]) { c.text = s; }
+                if let Some(ch) = self.user.find_child_by_id(a[0], a[1] as u32) {
+                    if let Some(w) = self.user.windows.get_mut(&ch) { w.title = s; }
+                }
                 self.refresh();
                 1
             }
             "GetDlgItemTextW" => {
-                let s = self.control(a[1]).map(|c| c.text.clone()).unwrap_or_default();
+                let s = self.user.find_child_by_id(a[0], a[1] as u32)
+                    .and_then(|ch| self.user.windows.get(&ch))
+                    .map(|w| w.title.clone()).unwrap_or_default();
                 self.mem.put_wstr(a[2], &s, a[3] as u32 as usize) as u64
             }
-            "SetWindowTextW" => {
-                let s = self.mem.wstr(a[1]);
-                if a[0] == HWND_DLG {
-                    if let Some(d) = self.dialog.as_mut() { d.title = s; }
-                } else if let Some(id) = self.hwnd_to_id(a[0]) {
-                    if let Some(c) = self.control(id as u64) { c.text = s; }
+            "CheckDlgButton" => {
+                if let Some(ch) = self.user.find_child_by_id(a[0], a[1] as u32) {
+                    if let Some(w) = self.user.windows.get_mut(&ch) { w.checked = a[2] != 0; }
                 }
                 self.refresh();
                 1
             }
-            "EnableWindow" | "ShowWindow" => {
-                if let Some(id) = self.hwnd_to_id(a[0]) {
-                    if let Some(c) = self.control(id as u64) {
-                        if name == "EnableWindow" { c.enabled = a[1] != 0 } else { c.visible = a[1] != 0 }
+            "IsDlgButtonChecked" => self.user.find_child_by_id(a[0], a[1] as u32)
+                .and_then(|ch| self.user.windows.get(&ch))
+                .map_or(0, |w| if w.checked { 1 } else { 0 }),
+            "CheckRadioButton" => {
+                for id in (a[1] as u32)..=(a[2] as u32) {
+                    if let Some(ch) = self.user.find_child_by_id(a[0], id) {
+                        if let Some(w) = self.user.windows.get_mut(&ch) { w.checked = id == a[3] as u32; }
                     }
+                }
+                self.refresh();
+                1
+            }
+            "SendDlgItemMessageW" => {
+                if let Some(ch) = self.user.find_child_by_id(a[0], a[1] as u32) {
+                    self.send(ch, a[2] as u32, a[3], a[4])?
+                } else { 0 }
+            }
+            "SetWindowTextW" => {
+                let s = self.mem.wstr(a[1]);
+                if let Some(w) = self.user.windows.get_mut(&a[0]) { w.title = s; }
+                self.refresh();
+                1
+            }
+            "GetWindowTextW" => {
+                let s = self.user.windows.get(&a[0]).map(|w| w.title.clone()).unwrap_or_default();
+                self.mem.put_wstr(a[1], &s, a[2] as u32 as usize) as u64
+            }
+            "GetWindowTextLengthW" => self.user.windows.get(&a[0])
+                .map_or(0, |w| w.title.encode_utf16().count() as u64),
+            "EnableWindow" => {
+                let prev = self.user.windows.get(&a[0]).map_or(false, |w| !w.enabled);
+                if let Some(w) = self.user.windows.get_mut(&a[0]) { w.enabled = a[1] != 0; }
+                self.refresh();
+                prev as u64
+            }
+            "IsWindowEnabled" => self.user.windows.get(&a[0]).map_or(0, |w| w.enabled as u64),
+            "ShowWindow" => {
+                let cmd = a[1] as u32;
+                let prev = self.user.windows.get(&a[0]).map_or(false, |w| w.visible);
+                if let Some(w) = self.user.windows.get_mut(&a[0]) {
+                    w.visible = cmd != 0;
+                    if cmd == 3 { w.maximized = true; }
+                    if cmd == 9 { w.maximized = false; }
+                }
+                if cmd != 0 && self.user.windows.get(&a[0]).is_some_and(|w| w.parent == 0) {
+                    let _ = self.paint_window(a[0]);
+                }
+                self.refresh();
+                prev as u64
+            }
+            "IsZoomed" => self.user.windows.get(&a[0]).map_or(0, |w| w.maximized as u64),
+            "UpdateWindow" => {
+                if self.user.windows.get(&a[0]).is_some_and(|w| w.needs_paint) {
+                    let _ = self.paint_window(a[0]);
                     self.refresh();
                 }
+                1
+            }
+            "InvalidateRect" => {
+                if let Some(w) = self.user.windows.get_mut(&a[0]) { w.needs_paint = true; }
+                1
+            }
+            "MoveWindow" => {
+                if let Some(w) = self.user.windows.get_mut(&a[0]) {
+                    w.x = a[1] as i32; w.y = a[2] as i32; w.w = a[3] as i32; w.h = a[4] as i32;
+                    w.needs_paint = true;
+                }
+                let sz = ((a[4] as u32 as u64) << 16) | (a[3] as u32 as u64 & 0xffff);
+                let _ = self.send(a[0], WM_SIZE, 0, sz);
+                self.refresh();
+                1
+            }
+            "GetWindowRect" => {
+                let (x, y, w, h) = self.user.windows.get(&a[0]).map_or((0, 0, 640, 480), |win| (win.x, win.y, win.w, win.h));
+                self.write_rect(a[1], x, y, x + w, y + h);
+                1
+            }
+            "GetClientRect" => {
+                let (cw, ch) = self.user.windows.get(&a[0]).map_or((640, 480), |win| win.client_size());
+                self.write_rect(a[1], 0, 0, cw, ch);
+                1
+            }
+            "ClientToScreen" | "ScreenToClient" => 1,
+            "GetParent" => self.user.windows.get(&a[0]).map_or(0, |w| w.parent),
+            "GetWindowLongPtrW" => self.user.get_window_long(a[0], a[1] as i32),
+            "SetWindowLongPtrW" => self.user.set_window_long(a[0], a[1] as i32, a[2]),
+            "GetWindowPlacement" => {
+                if a[1] != 0 {
+                    let (x, y, w, h) = self.user.windows.get(&a[0]).map_or((40, 40, 640, 480), |win| (win.x, win.y, win.w, win.h));
+                    self.mem.fill(a[1], 44, 0);
+                    self.mem.w32(a[1], 44);
+                    self.mem.w32(a[1] + 8, 1); // SW_SHOWNORMAL
+                    self.write_rect(a[1] + 28, x, y, x + w, y + h);
+                }
+                1
+            }
+            "SetWindowPlacement" => 1,
+            "GetDialogBaseUnits" => (16u64 << 16) | 8,
+            "MapDialogRect" => {
+                if a[1] != 0 {
+                    let (l, t, r, b) = self.read_rect(a[1]);
+                    self.write_rect(a[1], l * 2, t * 2, r * 2, b * 2);
+                }
+                1
+            }
+            "SetFocus" => { let old = self.user.focus; self.user.focus = a[0]; let _ = self.send(a[0], WM_SETFOCUS, old, 0); old }
+            "GetFocus" => self.user.focus,
+            "SetCapture" => { let old = self.user.capture; self.user.capture = a[0]; old }
+            "GetCapture" => self.user.capture,
+            "ReleaseCapture" => { self.user.capture = 0; 1 }
+            "GetKeyState" => 0,
+            "MapVirtualKeyW" => a[0],
+            "GetCursorPos" => { if a[0] != 0 { self.mem.w64(a[0], 0); } 1 }
+            "WindowFromPoint" | "ChildWindowFromPointEx" => self.user.active_top().unwrap_or(0),
+            "MonitorFromWindow" => 1,
+            "GetMonitorInfoA" | "GetMonitorInfoW" => {
+                if a[1] != 0 {
+                    self.mem.fill(a[1], 40, 0);
+                    self.mem.w32(a[1], 40);
+                    self.write_rect(a[1] + 4, 0, 0, 1024, 768);
+                    self.write_rect(a[1] + 20, 0, 0, 1024, 728);
+                    self.mem.w32(a[1] + 36, 1); // MONITORINFOF_PRIMARY
+                }
+                1
+            }
+            "SystemParametersInfoW" => 1,
+            "SendMessageW" => self.send(a[0], a[1] as u32, a[2], a[3])?,
+            "PostMessageW" => {
+                self.queue.push_back(Msg { hwnd: a[0], msg: a[1] as u32, wp: a[2], lp: a[3] });
+                1
+            }
+            "PostQuitMessage" => {
+                self.queue.push_back(Msg { hwnd: 0, msg: WM_QUIT, wp: a[0], lp: 0 });
                 0
             }
-            "SendMessageW" => self.send(a[0], a[1] as u32, a[2], a[3])?,
             "GetMessageW" => self.get_message(a[0]),
-            "PeekMessageW" => 0,
-            "IsDialogMessageW" => 0,
-            "TranslateMessage" => 0,
+            "PeekMessageW" => {
+                if let Some(m) = self.queue.front().cloned() {
+                    self.write_msg(a[0], &m);
+                    if a[4] & 1 != 0 { self.queue.pop_front(); }
+                    1
+                } else { 0 }
+            }
+            "IsDialogMessageW" | "TranslateMessage" | "TranslateAcceleratorW" => 0,
             "DispatchMessageW" => {
                 let (hwnd, msg) = (self.mem.u64(a[0]), self.mem.u32(a[0] + 8));
                 let (wp, lp) = (self.mem.u64(a[0] + 16), self.mem.u64(a[0] + 24));
                 self.send(hwnd, msg, wp, lp)?
             }
             "MessageBoxW" => self.message_box(a[1], a[2], a[3]),
-            "LoadIconW" => 1,
+            // ---- USER32: zasoby, menu, timery, schowek ----
+            "LoadStringW" => {
+                let id = a[1] as u32;
+                let s = pe::load_string(&mut self.mem, self.img.resources, id).unwrap_or_default();
+                if a[3] as u32 == 0 {
+                    // zwraca wskaźnik bezpośrednio do zasobu
+                    let p = self.new_wstr(&s);
+                    self.mem.w64(a[2], p);
+                    s.encode_utf16().count() as u64
+                } else {
+                    self.mem.put_wstr(a[2], &s, a[3] as u32 as usize) as u64
+                }
+            }
+            "LoadMenuW" => {
+                let (id, _) = self.str_or_int_res(a[1]);
+                if let Some(id) = id {
+                    if let Some(items) = pe::load_menu(&mut self.mem, self.img.resources, id) {
+                        return Ok(self.user.add_menu(items));
+                    }
+                }
+                self.user.add_menu(Vec::new())
+            }
+            "CreateMenu" | "CreatePopupMenu" => self.user.add_menu(Vec::new()),
+            "DestroyMenu" => self.user.menus.remove(&a[0]).is_some() as u64,
+            "SetMenu" => {
+                if let Some(w) = self.user.windows.get_mut(&a[0]) { w.menu = a[1]; }
+                self.refresh();
+                1
+            }
+            "GetMenu" => self.user.windows.get(&a[0]).map_or(0, |w| w.menu),
+            "DrawMenuBar" => { self.refresh(); 1 }
+            "GetSubMenu" => self.user.get_sub_menu(a[0], a[1] as usize),
+            "GetMenuItemCount" => self.user.menus.get(&a[0]).map_or(0, |m| m.items.len() as u64),
+            "AppendMenuW" => {
+                let flags = a[1] as u32;
+                let id = a[2] as u32;
+                let text = if flags & 0x0800 != 0 || a[3] == 0 { String::new() } else { self.mem.wstr(a[3]) };
+                let is_popup = flags & 0x10 != 0;
+                let children = if is_popup {
+                    self.user.menus.get(&a[2]).map(|m| m.items.clone()).unwrap_or_default()
+                } else { Vec::new() };
+                if let Some(m) = self.user.menus.get_mut(&a[0]) {
+                    m.items.push(MenuItem {
+                        id, text, is_popup,
+                        is_separator: flags & 0x0800 != 0,
+                        enabled: flags & 0x03 == 0,
+                        checked: flags & 0x08 != 0,
+                        children,
+                    });
+                }
+                1
+            }
+            "InsertMenuItemW" => {
+                let cb = self.mem.u32(a[3]);
+                let fmask = self.mem.u32(a[3] + 4);
+                let ftype = self.mem.u32(a[3] + 8);
+                let fstate = self.mem.u32(a[3] + 12);
+                let wid = self.mem.u32(a[3] + 16);
+                let hsub = self.mem.u64(a[3] + 24);
+                let dw_type_data = if cb >= 64 { self.mem.u64(a[3] + 56) } else { 0 };
+                let text = if fmask & 0x40 != 0 && dw_type_data != 0 { self.mem.wstr(dw_type_data) } else { String::new() };
+                let is_popup = hsub != 0;
+                let children = if is_popup {
+                    self.user.menus.get(&hsub).map(|m| m.items.clone()).unwrap_or_default()
+                } else { Vec::new() };
+                if let Some(m) = self.user.menus.get_mut(&a[0]) {
+                    let pos = if a[2] != 0 { (a[1] as usize).min(m.items.len()) } else { m.items.len() };
+                    m.items.insert(pos, MenuItem {
+                        id: wid,
+                        text,
+                        is_popup,
+                        is_separator: ftype & 0x800 != 0,
+                        enabled: fstate & 0x03 == 0,
+                        checked: fstate & 0x08 != 0,
+                        children,
+                    });
+                }
+                1
+            }
+            "GetMenuItemInfoW" => {
+                // (hmenu, item, fByPosition, lpmii)
+                let Some(menu) = self.user.menus.get(&a[0]).cloned() else { return Ok(0) };
+                let found = if a[2] != 0 {
+                    menu.items.get(a[1] as usize).cloned()
+                } else {
+                    menu.items.iter().find(|it| it.id == a[1] as u32).cloned()
+                };
+                let Some(it) = found else { return Ok(0) };
+                let info = a[3];
+                if info == 0 { return Ok(0); }
+                let cb = self.mem.u32(info);
+                let fmask = self.mem.u32(info + 4);
+                if fmask & 0x01 != 0 { // MIIM_STATE
+                    let mut st = 0u32;
+                    if !it.enabled { st |= 0x03; }
+                    if it.checked { st |= 0x08; }
+                    self.mem.w32(info + 12, st);
+                }
+                if fmask & 0x02 != 0 { // MIIM_ID
+                    self.mem.w32(info + 16, it.id);
+                }
+                if fmask & 0x04 != 0 { // MIIM_SUBMENU
+                    let sub = if it.is_popup { self.user.add_menu(it.children.clone()) } else { 0 };
+                    self.mem.w64(info + 24, sub);
+                }
+                if fmask & 0x10 != 0 || fmask & 0x100 != 0 { // MIIM_TYPE / MIIM_FTYPE
+                    self.mem.w32(info + 8, if it.is_separator { 0x0800 } else { 0 });
+                }
+                if (fmask & 0x10 != 0 || fmask & 0x40 != 0) && cb >= 72 { // MIIM_STRING
+                    let buf = self.mem.u64(info + 56);
+                    let cch = self.mem.u32(info + 64) as usize;
+                    let len = it.text.encode_utf16().count();
+                    if buf != 0 && cch > 0 {
+                        let written = self.mem.put_wstr(buf, &it.text, cch);
+                        self.mem.w32(info + 64, written as u32);
+                    } else {
+                        self.mem.w32(info + 64, len as u32);
+                    }
+                }
+                1
+            }
+            "SetMenuItemInfoW" => {
+                let info = a[3];
+                if info == 0 { return Ok(0); }
+                let fmask = self.mem.u32(info + 4);
+                let fstate = self.mem.u32(info + 12);
+                let wid = self.mem.u32(info + 16);
+                let text = if fmask & 0x40 != 0 || fmask & 0x10 != 0 {
+                    let buf = self.mem.u64(info + 56);
+                    if buf != 0 { Some(self.mem.wstr(buf)) } else { None }
+                } else { None };
+                let Some(menu) = self.user.menus.get_mut(&a[0]) else { return Ok(0) };
+                let idx = if a[2] != 0 {
+                    ((a[1] as usize) < menu.items.len()).then_some(a[1] as usize)
+                } else {
+                    menu.items.iter().position(|it| it.id == a[1] as u32)
+                };
+                let Some(idx) = idx else { return Ok(0) };
+                let it = &mut menu.items[idx];
+                if fmask & 0x01 != 0 {
+                    it.enabled = fstate & 0x03 == 0;
+                    it.checked = fstate & 0x08 != 0;
+                }
+                if fmask & 0x02 != 0 { it.id = wid; }
+                if let Some(t) = text { it.text = t; }
+                1
+            }
+            "RemoveMenu" => {
+                let Some(menu) = self.user.menus.get_mut(&a[0]) else { return Ok(0) };
+                if a[2] & 0x400 != 0 { // MF_BYPOSITION
+                    let idx = a[1] as usize;
+                    if idx < menu.items.len() { menu.items.remove(idx); 1 } else { 0 }
+                } else if let Some(idx) = menu.items.iter().position(|it| it.id == a[1] as u32) {
+                    menu.items.remove(idx); 1
+                } else { 0 }
+            }
+            "EnableMenuItem" => {
+                let Some(menu) = self.user.menus.get_mut(&a[0]) else { return Ok(INVALID) };
+                let idx = if a[2] & 0x400 != 0 {
+                    ((a[1] as usize) < menu.items.len()).then_some(a[1] as usize)
+                } else {
+                    menu.items.iter().position(|it| it.id == a[1] as u32)
+                };
+                if let Some(idx) = idx {
+                    let prev = if menu.items[idx].enabled { 0 } else { 1 };
+                    menu.items[idx].enabled = a[2] & 0x03 == 0;
+                    prev
+                } else { INVALID }
+            }
+            "CheckMenuItem" => {
+                let Some(menu) = self.user.menus.get_mut(&a[0]) else { return Ok(INVALID) };
+                let idx = if a[2] & 0x400 != 0 {
+                    ((a[1] as usize) < menu.items.len()).then_some(a[1] as usize)
+                } else {
+                    menu.items.iter().position(|it| it.id == a[1] as u32)
+                };
+                if let Some(idx) = idx {
+                    let prev = if menu.items[idx].checked { 8 } else { 0 };
+                    menu.items[idx].checked = a[2] & 0x08 != 0;
+                    prev
+                } else { INVALID }
+            }
+            "CheckMenuRadioItem" => {
+                let Some(menu) = self.user.menus.get_mut(&a[0]) else { return Ok(0) };
+                let by_pos = a[4] & 0x400 != 0;
+                for (i, it) in menu.items.iter_mut().enumerate() {
+                    let key = if by_pos { i as u32 } else { it.id };
+                    if key >= a[1] as u32 && key <= a[2] as u32 {
+                        it.checked = key == a[3] as u32;
+                    }
+                }
+                1
+            }
+            "TrackPopupMenuEx" => 0,
+            "LoadAcceleratorsW" => 0,
+            "LoadIconW" | "LoadCursorW" | "SetCursor" | "DestroyIcon" => 1,
+            "LoadBitmapW" => {
+                let (id, _) = self.str_or_int_res(a[1]);
+                if let Some(id) = id {
+                    if let Some(bmp) = pe::load_bitmap(&mut self.mem, self.img.resources, id) {
+                        return Ok(self.gdi.add_bitmap_data(bmp));
+                    }
+                }
+                0
+            }
+            "SetTimer" => {
+                self.user.timers.insert((a[0], a[1]), user32::Timer {
+                    hwnd: a[0], id: a[1], elapse_ms: a[2] as u32, proc_addr: a[3],
+                });
+                a[1].max(1)
+            }
+            "KillTimer" => self.user.timers.remove(&(a[0], a[1])).is_some() as u64,
+            "OpenClipboard" | "CloseClipboard" | "EmptyClipboard" => 1,
+            "SetClipboardData" => {
+                if a[0] == 13 && a[1] != 0 { self.user.clipboard_text = self.mem.wstr(a[1]); }
+                a[1]
+            }
+            "GetClipboardData" => if a[0] == 13 && !self.user.clipboard_text.is_empty() {
+                let s = self.user.clipboard_text.clone();
+                self.new_wstr(&s)
+            } else { 0 },
+            "RegisterClipboardFormatW" => {
+                let s = self.mem.wstr(a[0]);
+                self.user.register_clipboard_format(&s) as u64
+            }
             "ExitWindowsEx" => 1,
+            // ---- USER32: malowanie (Paint & DC) ----
+            "GetDC" => self.gdi.create_dc(a[0], false),
+            "ReleaseDC" => self.gdi.delete_dc(a[1]) as u64,
+            "BeginPaint" => {
+                let hdc = self.gdi.create_dc(a[0], false);
+                let (cw, ch) = self.user.windows.get(&a[0]).map_or((640, 480), |w| w.client_size());
+                if a[1] != 0 {
+                    self.mem.fill(a[1], 72, 0);
+                    self.mem.w64(a[1], hdc);
+                    self.mem.w32(a[1] + 8, 1); // fErase
+                    self.write_rect(a[1] + 12, 0, 0, cw, ch);
+                }
+                hdc
+            }
+            "EndPaint" => {
+                if a[1] != 0 {
+                    let hdc = self.mem.u64(a[1]);
+                    self.gdi.delete_dc(hdc);
+                }
+                if let Some(fb) = self.user.active_framebuffer() {
+                    self.host.framebuffer(fb.w, fb.h, &fb.pixels);
+                }
+                1
+            }
+            "GetSysColor" => gdi32::get_sys_color(a[0] as u32) as u64,
+            "GetSysColorBrush" => a[0] + 1,
+            "FillRect" => {
+                let (l, t, r, b) = self.read_rect(a[1]);
+                let color = self.gdi.brush_color(a[2], self.gdi.dcs.get(&a[0])).unwrap_or(0x00FF_FFFF);
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.fill_rect(l + ox, t + oy, r + ox, b + oy, color));
+                1
+            }
+            "FrameRect" => {
+                let (l, t, r, b) = self.read_rect(a[1]);
+                let color = self.gdi.brush_color(a[2], self.gdi.dcs.get(&a[0])).unwrap_or(0);
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.frame_rect(l + ox, t + oy, r + ox, b + oy, color, 1));
+                1
+            }
+            "InvertRect" => {
+                let (l, t, r, b) = self.read_rect(a[1]);
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.invert_rect(l + ox, t + oy, r + ox, b + oy));
+                1
+            }
+            "DrawEdge" => {
+                let (l, t, r, b) = self.read_rect(a[1]);
+                let gdi_ref = &self.gdi as *const GdiState;
+                self.with_dc_fb(a[0], |fb, (ox, oy)| unsafe { (*gdi_ref).draw_edge(fb, l + ox, t + oy, r + ox, b + oy, a[2] as u32) });
+                1
+            }
+            "DrawTextW" => {
+                let text = self.wide_arg(a[1], a[2] as i32);
+                let s = String::from_utf16_lossy(&text);
+                let (l, t, r, b) = self.read_rect(a[3]);
+                let fmt = a[4] as u32;
+                let scale = self.gdi.font_scale(a[0]);
+                let (tw, th) = gdi32::measure_text(&s, scale);
+                if fmt & 0x0400 != 0 {
+                    // DT_CALCRECT
+                    self.write_rect(a[3], l, t, l + tw, t + th);
+                } else {
+                    let tx = if fmt & 1 != 0 { l + ((r - l - tw) / 2).max(0) }
+                        else if fmt & 2 != 0 { (r - tw).max(l) } else { l };
+                    let ty = if fmt & 4 != 0 && fmt & 0x20 != 0 { t + ((b - t - th) / 2).max(0) } else { t };
+                    let dc = self.gdi.dcs.get(&a[0]).cloned();
+                    let fg = dc.as_ref().map_or(0, |d| d.text_color);
+                    let bg = dc.as_ref().and_then(|d| (d.bk_mode == gdi32::OPAQUE).then_some(d.bk_color));
+                    self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_text(tx + ox, ty + oy, &s, fg, bg, scale));
+                }
+                th as u64
+            }
+            // ---- GDI32 ----
+            "GetStockObject" => gdi32::stock_object(a[0] as u32),
+            "CreateSolidBrush" => self.gdi.add_obj(GdiObj::Brush { color: Some(a[0] as u32) }),
+            "CreatePen" => self.gdi.add_obj(GdiObj::Pen { style: a[0] as u32, width: a[1] as i32, color: a[2] as u32 }),
+            "CreateFontW" => {
+                let face_ptr = self.mem.u64(self.cpu.sp + 40); let face = if face_ptr != 0 { self.mem.wstr(face_ptr) } else { "Segoe UI".into() };
+                self.gdi.add_obj(GdiObj::Font { height: a[0] as i32, weight: a[4] as i32, face })
+            }
+            "CreateFontIndirectW" => {
+                let h = self.mem.u32(a[0]) as i32;
+                let w = self.mem.u32(a[0] + 16) as i32;
+                let face = self.mem.wstr(a[0] + 28);
+                self.gdi.add_obj(GdiObj::Font { height: h, weight: w, face })
+            }
+            "CreateRectRgn" => self.gdi.add_obj(GdiObj::Region {
+                x: a[0] as i32, y: a[1] as i32, w: (a[2] as i32 - a[0] as i32).max(0), h: (a[3] as i32 - a[1] as i32).max(0),
+            }),
+            "CreateCompatibleDC" => self.gdi.create_dc(0, true),
+            "DeleteDC" => self.gdi.delete_dc(a[0]) as u64,
+            "SelectObject" => self.gdi.select_object(a[0], a[1]),
+            "DeleteObject" => self.gdi.delete_obj(a[0]) as u64,
+            "SaveDC" => self.gdi.save_dc(a[0]),
+            "RestoreDC" => self.gdi.restore_dc(a[0], a[1] as i32) as u64,
+            "CreateCompatibleBitmap" | "CreateBitmap" => {
+                let w = (a[1] as i32).max(1) as u32;
+                let h = (a[2] as i32).max(1) as u32;
+                self.gdi.add_obj(GdiObj::Bitmap(Framebuffer::new(w, h, 0)))
+            }
+            "CreateDIBSection" => {
+                let w = (self.mem.u32(a[1] + 4) as i32).max(1) as u32;
+                let h = (self.mem.u32(a[1] + 8) as i32).unsigned_abs().max(1);
+                let bits = self.alloc((w as u64) * (h as u64) * 4);
+                if a[3] != 0 { self.mem.w64(a[3], bits); }
+                self.gdi.add_obj(GdiObj::Bitmap(Framebuffer::new(w, h, 0)))
+            }
+            "SetDIBits" => {
+                if let Some(bmp) = self.gdi.read_dib_from_mem(&mut self.mem, a[5], a[4]) {
+                    let h = bmp.h as u64;
+                    if let Some(GdiObj::Bitmap(fb)) = self.gdi.objects.get_mut(&a[1]) {
+                        *fb = Framebuffer { w: bmp.w, h: bmp.h, pixels: bmp.pixels, dirty: true };
+                    }
+                    h
+                } else { 0 }
+            }
+            "StretchDIBits" => {
+                let dx = a[1] as i32; let dy = a[2] as i32;
+                let dw = a[3] as i32; let dh = a[4] as i32;
+                let sx = a[5] as i32; let sy = a[6] as i32;
+                let sw = a[7] as i32;
+                let sh = self.mem.u32(self.cpu.sp) as i32;
+                let lpbits = self.mem.u64(self.cpu.sp + 8);
+                let lpbmi = self.mem.u64(self.cpu.sp + 16);
+                let rop = self.mem.u32(self.cpu.sp + 32);
+                if let Some(bmp) = self.gdi.read_dib_from_mem(&mut self.mem, lpbmi, lpbits) {
+                    let src = Framebuffer { w: bmp.w, h: bmp.h, pixels: bmp.pixels, dirty: false };
+                    let gdi_ptr = &mut self.gdi as *mut GdiState;
+                    self.with_dc_fb(a[0], |fb, (ox, oy)| unsafe {
+                        (*gdi_ptr).blit(fb, dx + ox, dy + oy, dw, dh, Some(&src), sx, sy, sw, sh, rop, 0);
+                    });
+                    sh.max(0) as u64
+                } else { 0 }
+            }
+            "BitBlt" => {
+                let dx = a[1] as i32; let dy = a[2] as i32;
+                let dw = a[3] as i32; let dh = a[4] as i32;
+                let src_dc = a[5];
+                let sx = a[6] as i32; let sy = a[7] as i32;
+                let rop = self.mem.u32(self.cpu.sp);
+                let src_fb = self.get_dc_fb_clone(src_dc);
+                let brush = self.gdi.dcs.get(&a[0]).and_then(|d| self.gdi.brush_color(d.selected_brush, Some(d))).unwrap_or(0);
+                let gdi_ptr = &mut self.gdi as *mut GdiState;
+                self.with_dc_fb(a[0], |fb, (ox, oy)| unsafe {
+                    (*gdi_ptr).blit(fb, dx + ox, dy + oy, dw, dh, src_fb.as_ref(), sx, sy, dw, dh, rop, brush);
+                });
+                1
+            }
+            "StretchBlt" => {
+                let dx = a[1] as i32; let dy = a[2] as i32;
+                let dw = a[3] as i32; let dh = a[4] as i32;
+                let src_dc = a[5];
+                let sx = a[6] as i32; let sy = a[7] as i32;
+                let sw = self.mem.u32(self.cpu.sp) as i32;
+                let sh = self.mem.u32(self.cpu.sp + 8) as i32;
+                let rop = self.mem.u32(self.cpu.sp + 16);
+                let src_fb = self.get_dc_fb_clone(src_dc);
+                let brush = self.gdi.dcs.get(&a[0]).and_then(|d| self.gdi.brush_color(d.selected_brush, Some(d))).unwrap_or(0);
+                let gdi_ptr = &mut self.gdi as *mut GdiState;
+                self.with_dc_fb(a[0], |fb, (ox, oy)| unsafe {
+                    (*gdi_ptr).blit(fb, dx + ox, dy + oy, dw, dh, src_fb.as_ref(), sx, sy, sw, sh, rop, brush);
+                });
+                1
+            }
+            "PatBlt" => {
+                let brush = self.gdi.dcs.get(&a[0]).and_then(|d| self.gdi.brush_color(d.selected_brush, Some(d))).unwrap_or(0);
+                let gdi_ptr = &mut self.gdi as *mut GdiState;
+                self.with_dc_fb(a[0], |fb, (ox, oy)| unsafe {
+                    (*gdi_ptr).blit(fb, a[1] as i32 + ox, a[2] as i32 + oy, a[3] as i32, a[4] as i32, None, 0, 0, 0, 0, a[5] as u32, brush);
+                });
+                1
+            }
+            "Rectangle" => {
+                let (l, t, r, b) = (a[1] as i32, a[2] as i32, a[3] as i32, a[4] as i32);
+                let dc = self.gdi.dcs.get(&a[0]).cloned();
+                let fill = dc.as_ref().and_then(|d| self.gdi.brush_color(d.selected_brush, Some(d)));
+                let pen = dc.as_ref().and_then(|d| self.gdi.pen_info(d.selected_pen, Some(d)));
+                self.with_dc_fb(a[0], |fb, (ox, oy)| {
+                    if let Some(c) = fill { fb.fill_rect(l + ox, t + oy, r + ox, b + oy, c); }
+                    if let Some((pc, pw)) = pen { fb.frame_rect(l + ox, t + oy, r + ox, b + oy, pc, pw); }
+                });
+                1
+            }
+            "Ellipse" => {
+                let dc = self.gdi.dcs.get(&a[0]).cloned();
+                let fill = dc.as_ref().and_then(|d| self.gdi.brush_color(d.selected_brush, Some(d)));
+                let pen = dc.as_ref().and_then(|d| self.gdi.pen_info(d.selected_pen, Some(d)));
+                self.with_dc_fb(a[0], |fb, (ox, oy)| {
+                    fb.draw_ellipse(a[1] as i32 + ox, a[2] as i32 + oy, a[3] as i32 + ox, a[4] as i32 + oy, fill, pen);
+                });
+                1
+            }
+            "MoveToEx" => {
+                if let Some(dc) = self.gdi.dcs.get_mut(&a[0]) {
+                    if a[3] != 0 { self.mem.w32(a[3], dc.cur_x as u32); self.mem.w32(a[3] + 4, dc.cur_y as u32); }
+                    dc.cur_x = a[1] as i32; dc.cur_y = a[2] as i32;
+                }
+                1
+            }
+            "LineTo" => {
+                let (x0, y0, pen) = {
+                    let Some(dc) = self.gdi.dcs.get(&a[0]).cloned() else { return Ok(0) };
+                    let pen = self.gdi.pen_info(dc.selected_pen, Some(&dc));
+                    (dc.cur_x, dc.cur_y, pen)
+                };
+                let (x1, y1) = (a[1] as i32, a[2] as i32);
+                if let Some((pc, pw)) = pen {
+                    self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_line(x0 + ox, y0 + oy, x1 + ox, y1 + oy, pc, pw));
+                }
+                if let Some(dc) = self.gdi.dcs.get_mut(&a[0]) { dc.cur_x = x1; dc.cur_y = y1; }
+                1
+            }
+            "SetPixel" | "SetPixelV" => {
+                let (r, g, b) = gdi32::colorref_to_rgb(a[3] as u32);
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.set_px(a[1] as i32 + ox, a[2] as i32 + oy, r, g, b, 255));
+                a[3]
+            }
+            "GetPixel" => {
+                let px = self.with_dc_fb(a[0], |fb, (ox, oy)| fb.get_px(a[1] as i32 + ox, a[2] as i32 + oy))
+                    .unwrap_or((0, 0, 0, 255));
+                gdi32::rgb_to_colorref(px.0, px.1, px.2) as u64
+            }
+            "SetTextColor" => {
+                let old = self.gdi.dcs.get(&a[0]).map_or(0, |d| d.text_color);
+                if let Some(d) = self.gdi.dcs.get_mut(&a[0]) { d.text_color = a[1] as u32; }
+                old as u64
+            }
+            "GetTextColor" => self.gdi.dcs.get(&a[0]).map_or(0, |d| d.text_color as u64),
+            "SetBkColor" => {
+                let old = self.gdi.dcs.get(&a[0]).map_or(0x00FF_FFFF, |d| d.bk_color);
+                if let Some(d) = self.gdi.dcs.get_mut(&a[0]) { d.bk_color = a[1] as u32; }
+                old as u64
+            }
+            "GetBkColor" => self.gdi.dcs.get(&a[0]).map_or(0x00FF_FFFF, |d| d.bk_color as u64),
+            "SetBkMode" => {
+                let old = self.gdi.dcs.get(&a[0]).map_or(gdi32::OPAQUE, |d| d.bk_mode);
+                if let Some(d) = self.gdi.dcs.get_mut(&a[0]) { d.bk_mode = a[1] as i32; }
+                old as u64
+            }
+            "GetBkMode" => self.gdi.dcs.get(&a[0]).map_or(gdi32::OPAQUE as u64, |d| d.bk_mode as u64),
+            "TextOutW" => {
+                let text = self.wide_arg(a[3], a[4] as i32);
+                let s = String::from_utf16_lossy(&text);
+                let scale = self.gdi.font_scale(a[0]);
+                let dc = self.gdi.dcs.get(&a[0]).cloned();
+                let fg = dc.as_ref().map_or(0, |d| d.text_color);
+                let bg = dc.as_ref().and_then(|d| (d.bk_mode == gdi32::OPAQUE).then_some(d.bk_color));
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_text(a[1] as i32 + ox, a[2] as i32 + oy, &s, fg, bg, scale));
+                1
+            }
+            "ExtTextOutW" => {
+                let text = self.wide_arg(a[5], a[6] as i32);
+                let s = String::from_utf16_lossy(&text);
+                let scale = self.gdi.font_scale(a[0]);
+                let dc = self.gdi.dcs.get(&a[0]).cloned();
+                let fg = dc.as_ref().map_or(0, |d| d.text_color);
+                let bg = dc.as_ref().and_then(|d| (d.bk_mode == gdi32::OPAQUE).then_some(d.bk_color));
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_text(a[1] as i32 + ox, a[2] as i32 + oy, &s, fg, bg, scale));
+                1
+            }
+            "GetTextExtentPoint32W" => {
+                let text = self.wide_arg(a[1], a[2] as i32);
+                let s = String::from_utf16_lossy(&text);
+                let (w, h) = gdi32::measure_text(&s, self.gdi.font_scale(a[0]));
+                if a[3] != 0 { self.mem.w32(a[3], w as u32); self.mem.w32(a[3] + 4, h as u32); }
+                1
+            }
+            "GetTextMetricsW" => {
+                let scale = self.gdi.font_scale(a[0]);
+                self.gdi.write_text_metrics(&mut self.mem, a[1], scale);
+                1
+            }
+            "GetDeviceCaps" => self.gdi.get_device_caps(a[1] as i32) as u64,
+            "GetObjectW" => {
+                match self.gdi.get_obj(a[0], None) {
+                    Some(GdiObj::Bitmap(fb)) if a[2] != 0 && a[1] as usize >= 24 => {
+                        self.mem.fill(a[2], 32, 0);
+                        self.mem.w32(a[2] + 4, fb.w);
+                        self.mem.w32(a[2] + 8, fb.h);
+                        self.mem.w32(a[2] + 12, fb.w * 4);
+                        self.mem.w16(a[2] + 16, 1);
+                        self.mem.w16(a[2] + 18, 32);
+                        32
+                    }
+                    _ => 0,
+                }
+            }
+            "SetViewportOrgEx" => {
+                if let Some(dc) = self.gdi.dcs.get_mut(&a[0]) {
+                    if a[3] != 0 { self.mem.w32(a[3], dc.org_x as u32); self.mem.w32(a[3] + 4, dc.org_y as u32); }
+                    dc.org_x = a[1] as i32; dc.org_y = a[2] as i32;
+                }
+                1
+            }
+            "SetMapMode" => {
+                let old = self.gdi.dcs.get(&a[0]).map_or(1, |d| d.map_mode);
+                if let Some(dc) = self.gdi.dcs.get_mut(&a[0]) { dc.map_mode = a[1] as i32; }
+                old as u64
+            }
+            // ---- OLEAUT32 ordinals (prawdziwy format BSTR z prefiksem długości u32) ----
+            "#2" => { // SysAllocString
+                if a[0] == 0 { 0 } else {
+                    let s = self.mem.wstr(a[0]);
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    let byte_len = (units.len() * 2) as u32;
+                    let base = self.alloc(4 + byte_len as u64 + 2);
+                    if base == 0 { 0 } else {
+                        self.mem.w32(base, byte_len);
+                        for (i, c) in units.iter().enumerate() { self.mem.w16(base + 4 + 2 * i as u64, *c); }
+                        base + 4
+                    }
+                }
+            }
+            "#4" => { // SysAllocStringLen
+                let n = (a[1] as u32 as usize).min(1 << 20);
+                let byte_len = (n * 2) as u32;
+                let base = self.alloc(4 + byte_len as u64 + 2);
+                if base == 0 { 0 } else {
+                    self.mem.w32(base, byte_len);
+                    if a[0] != 0 {
+                        for i in 0..n {
+                            let c = self.mem.u16(a[0] + 2 * i as u64);
+                            self.mem.w16(base + 4 + 2 * i as u64, c);
+                        }
+                    }
+                    base + 4
+                }
+            }
+            "#6" => { // SysFreeString
+                if a[0] >= 4 { self.release(a[0] - 4); }
+                0
+            }
+            "#7" => { // SysStringLen
+                if a[0] >= 4 { (self.mem.u32(a[0] - 4) / 2) as u64 } else { 0 }
+            }
+            "#149" => { // SysStringByteLen
+                if a[0] >= 4 { self.mem.u32(a[0] - 4) as u64 } else { 0 }
+            }
+            "#9" => { // VariantClear
+                if a[0] != 0 { self.mem.fill(a[0], 24, 0); }
+                0
+            }
+            "#10" => { // VariantCopy
+                if a[0] != 0 && a[1] != 0 { self.mem.copy(a[0], a[1], 24); }
+                0
+            }
             _ => {
-                if !self.unknown.iter().any(|u| u == name) {
-                    self.host.log(&format!("brak funkcji: {name}"));
-                    self.unknown.push(name.into());
+                let tag = format!("{dll}!{name}");
+                if !self.unknown.iter().any(|u| u == &tag) {
+                    self.host.log(&format!("brak funkcji: {name} ({dll})"));
+                    self.unknown.push(tag);
                 }
                 0
             }
@@ -819,6 +2722,7 @@ impl<'a> Machine<'a> {
     }
 
     fn wide_arg(&mut self, p: u64, len: i32) -> Vec<u16> {
+        if p == 0 { return Vec::new(); }
         if len >= 0 {
             return (0..(len as u64).min(1 << 20)).map(|i| self.mem.u16(p + 2 * i)).collect();
         }
