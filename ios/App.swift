@@ -1076,13 +1076,13 @@ struct ContentView: View {
                 do {
                     try FileManager.default.copyItem(at: url, to: copy)
                 } catch {
-                    architectureError = "Nie udało się skopiować pliku: \\(error.localizedDescription)"
+                    architectureError = "Nie udało się skopiować pliku: \(error.localizedDescription)"
                     return
                 }
             }
             // Wariant x64/ARM64 opisuje wybrany pakiet. Sam instalator może być
             // 32-bitowym stubem, więc nie odrzucamy go na podstawie nagłówka PE.
-            session.log("wybrany wariant instalacji: \\(selectedArchitecture.rawValue)")
+            session.log("wybrany wariant instalacji: \(selectedArchitecture.rawValue)")
             if let machine = peMachine(copy) {
                 session.log(String(format: "architektura pliku instalatora PE: 0x%04X", machine))
             }
@@ -1113,9 +1113,9 @@ struct ContentView: View {
             .buttonStyle(.borderedProminent)
             .disabled(session.running)
 
-            ForEach(bundled, id: \\.self) { exe in
+            ForEach(bundled, id: \.self) { exe in
                 Button {
-                    session.log("wybrany wariant instalacji: \\(selectedArchitecture.rawValue)")
+                    session.log("wybrany wariant instalacji: \(selectedArchitecture.rawValue)")
                     open(exe)
                 } label: {
                     Label(exe.deletingPathExtension().lastPathComponent, systemImage: "shippingbox")
@@ -1143,12 +1143,12 @@ struct ContentView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "app.dashed").font(.largeTitle).foregroundColor(.secondary)
                     Text("Brak programów").font(.headline)
-                    Text("Nie znaleziono programów \\(selectedArchitecture.rawValue) w folderach Program Files.")
+                    Text("Nie znaleziono programów \(selectedArchitecture.rawValue) w folderach Program Files.")
                         .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(filteredPrograms, id: \\.self) { exe in
+                List(filteredPrograms, id: \.self) { exe in
                     Button {
                         open(exe)
                     } label: {
