@@ -360,6 +360,9 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
     let mut iat_slots = Vec::new();
     let (rva, len) = dir(1)?;
     if rva != 0 && len >= 20 {
+        if rva.checked_add(len).is_none_or(|end| end > size as u64) {
+            return Err("katalog importów wykracza poza obraz PE".into());
+        }
         let mut desc_off = 0u64;
         while desc_off + 20 <= len && imports.len() < 8192 {
             let d = eff_base + rva + desc_off;
