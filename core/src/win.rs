@@ -1674,6 +1674,25 @@ impl<'a> Machine<'a> {
                 }
                 (s.len() + 1) as u64
             }
+            "SetEnvironmentVariableW" => {
+                let key = self.mem.wstr(a[0]).to_ascii_uppercase();
+                if key.is_empty() { self.fail(87, 0) } else { 1 }
+            }
+            "GetEnvironmentVariableW" => {
+                let key = self.mem.wstr(a[0]).to_ascii_uppercase();
+                let value = match key.as_str() {
+                    "TEMP" | "TMP" => "C:\\Temp",
+                    "WINDIR" | "SYSTEMROOT" => "C:\\Windows",
+                    "PROGRAMFILES" => "C:\\Program Files",
+                    "PATH" => "C:\\Windows\\System32;C:\\Windows",
+                    _ => return Ok(self.fail(203, 0)),
+                };
+                let needed = value.encode_utf16().count();
+                let cap = a[2] as u32 as usize;
+                if a[1] == 0 || cap == 0 { return Ok(self.fail(122, (needed + 1) as u64)); }
+                self.mem.put_wstr(a[1], value, cap);
+                if needed >= cap { self.fail(122, (needed + 1) as u64) } else { needed as u64 }
+            }
             "GetStartupInfoW" => {
                 self.mem.fill(a[0], 104, 0);
                 self.mem.w32(a[0], 104);
@@ -1717,14 +1736,10 @@ impl<'a> Machine<'a> {
                 let wide = self.mem.wstr(a[0]);
                 // Niektóre instalatory przekazują bufor ANSI do wariantu W.
                 let narrow = self.cstr(a[0]);
-                let s = if !wide.is_ascii()
-                    && narrow.to_ascii_lowercase().contains(".dll")
-                    && narrow.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-                {
-                    narrow
-                } else {
-                    wide
-                }.to_ascii_lowercase();
+                // ANSI passed to a W API otherwise decodes as unrelated UTF-16 characters.
+                let narrow_is_dll = narrow.to_ascii_lowercase().ends_with(".dll")
+                    && narrow.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
+                let s = (if narrow_is_dll { narrow } else { wide }).to_ascii_lowercase();
                 if s.is_empty() { return Ok(self.fail(126, 0)); }
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
@@ -2236,6 +2251,26 @@ impl<'a> Machine<'a> {
             "GetSystemDirectoryW" => self.mem.put_wstr(a[0], "C:\\Windows\\System32", a[1] as u32 as usize) as u64,
             "GetWindowsDirectoryW" => self.mem.put_wstr(a[0], "C:\\Windows", a[1] as u32 as usize) as u64,
             "GetTempPathW" => self.mem.put_wstr(a[1], "C:\\Temp\\", a[0] as u32 as usize) as u64,
+            "GetTempFileNameW" => {
+                let dir = if a[0] != 0 { self.mem.wstr(a[0]) } else { "C:\\Temp\\".to_string() };
+                let prefix = if a[1] != 0 { self.mem.wstr(a[1]) } else { "WLT".to_string() };
+                let prefix: String = prefix.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect();
+                let id = if a[2] != 0 { a[2] as u32 } else {
+                    (self.start_instant.elapsed().as_nanos() as u32).max(1)
+                };
+                let prefix = if prefix.is_empty() { "WLT" } else { &prefix };
+                let name = format!("{prefix}{id:08X}.tmp");
+                let full = format!("{}{}", if dir.ends_with('\\') || dir.ends_with('/') { dir } else { format!("{dir}\\") }, name);
+                let host_path = fs::host_path(&self.drive, &fs::normalize(&full, &self.cwd));
+                if a[3] == 0 { return Ok(self.fail(87, 0)); }
+                if a[2] == 0 {
+                    if let Err(e) = OpenOptions::new().write(true).create_new(true).open(&host_path) {
+                        return Ok(self.io_fail(e, 0));
+                    }
+                }
+                self.mem.put_wstr(a[3], &full, 260);
+                id as u64
+            },
             "GetCurrentDirectoryW" => {
                 let c = self.cwd.clone();
                 self.mem.put_wstr(a[1], &c, a[0] as u32 as usize) as u64
