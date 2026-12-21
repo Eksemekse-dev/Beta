@@ -1714,7 +1714,17 @@ impl<'a> Machine<'a> {
                 self.mem.put_wstr(a[1], &s, a[2] as u32 as usize) as u64
             }
             "LoadLibraryW" | "LoadLibraryExW" => {
-                let s = self.mem.wstr(a[0]).to_ascii_lowercase();
+                let wide = self.mem.wstr(a[0]);
+                // Niektóre instalatory przekazują bufor ANSI do wariantu W.
+                let narrow = self.cstr(a[0]);
+                let s = if !wide.is_ascii()
+                    && narrow.to_ascii_lowercase().contains(".dll")
+                    && narrow.bytes().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+                {
+                    narrow
+                } else {
+                    wide
+                }.to_ascii_lowercase();
                 if s.is_empty() { return Ok(self.fail(126, 0)); }
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll" | "uxtheme.dll");
@@ -1732,7 +1742,7 @@ impl<'a> Machine<'a> {
                     self.fail(126, 0)
                 }
             }
-            "LoadLibraryExA" => {
+            "LoadLibraryA" | "LoadLibraryExA" => {
                 let s = self.cstr(a[0]).to_ascii_lowercase();
                 let short = s.rsplit(['\\', '/']).next().unwrap_or(&s).to_string();
                 let ok = matches!(short.as_str(), "kernel32.dll" | "user32.dll" | "gdi32.dll" | "advapi32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll" | "comctl32.dll" | "comdlg32.dll" | "ntdll.dll");
@@ -1751,6 +1761,10 @@ impl<'a> Machine<'a> {
             }
             "GetProcAddress" => self.fail(127, 0),
             "FreeLibrary" => 1,
+            "CharNextW" => {
+                let p = a[0];
+                if p == 0 || self.mem.u16(p) == 0 { p } else { p + 2 }
+            }
             "GetLastError" => self.last_error as u64,
             "SetLastError" => { self.last_error = a[0] as u32; 0 }
             "SetUnhandledExceptionFilter" => 0,
