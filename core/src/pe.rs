@@ -252,15 +252,21 @@ fn le32(d: &[u8], o: usize) -> Result<u32, String> {
     d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| "plik PE ucięty".into())
 }
 
-fn cstr(m: &mut Mem, mut a: u64) -> String {
-    let mut s = String::new();
-    while s.len() < 256 {
-        let c = m.read(a, 1) as u8;
-        if c == 0 { break; }
-        s.push(c as char);
-        a += 1;
+fn image_cstr(m: &mut Mem, base: u64, image_size: usize, rva: u64) -> Result<String, String> {
+    if rva >= image_size as u64 {
+        return Err(format!("łańcuch importu poza obrazem PE (RVA {rva:#x})"));
     }
-    s
+    let max = (image_size as u64 - rva).min(4096);
+    let mut bytes = Vec::new();
+    for i in 0..max {
+        let b = m.u8(base + rva + i);
+        if b == 0 {
+            return String::from_utf8(bytes)
+                .map_err(|_| format!("niepoprawna nazwa ASCII w importach PE (RVA {rva:#x})"));
+        }
+        bytes.push(b);
+    }
+    Err(format!("niezakończony napis w importach PE (RVA {rva:#x})"))
 }
 
 pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
@@ -353,40 +359,69 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
     let mut imports = Vec::new();
     let mut iat_slots = Vec::new();
     let (rva, len) = dir(1)?;
-    let mut d = eff_base + rva;
-    while len != 0 {
-        let (lookup, name, iat) = (m.u32(d) as u64, m.u32(d + 12) as u64, m.u32(d + 16) as u64);
-        if name == 0 || imports.len() > 8192 { break; }
-        let dll = cstr(m, eff_base + name).to_ascii_lowercase();
-        let table = if lookup != 0 { lookup } else { iat };
-        for k in 0..8192u64 {
-            if is_64 {
-                let t = m.u64(eff_base + table + 8 * k);
-                if t == 0 { break; }
-                let f = if t >> 63 == 1 {
-                    format!("#{}", t & 0xffff)
-                } else {
-                    cstr(m, eff_base + (t & 0x7fff_ffff) + 2)
-                };
-                let slot = eff_base + iat + 8 * k;
-                m.w64(slot, import_base + 4 * imports.len() as u64);
-                iat_slots.push(slot);
-                imports.push((dll.clone(), f));
-            } else {
-                let t = m.u32(eff_base + table + 4 * k);
-                if t == 0 { break; }
-                let f = if t >> 31 == 1 {
-                    format!("#{}", t & 0xffff)
-                } else {
-                    cstr(m, eff_base + (t & 0x7fff_ffff) as u64 + 2)
-                };
-                let slot = eff_base + iat + 4 * k;
-                m.w32(slot, (import_base + 4 * imports.len() as u64) as u32);
-                iat_slots.push(slot);
-                imports.push((dll.clone(), f));
+    if rva != 0 && len >= 20 {
+        let mut desc_off = 0u64;
+        while desc_off + 20 <= len && imports.len() < 8192 {
+            let d = eff_base + rva + desc_off;
+            let lookup = m.u32(d) as u64;
+            let timestamp = m.u32(d + 4);
+            let forwarder = m.u32(d + 8);
+            let name = m.u32(d + 12) as u64;
+            let iat = m.u32(d + 16) as u64;
+            if lookup == 0 && timestamp == 0 && forwarder == 0 && name == 0 && iat == 0 {
+                break;
             }
+            if name == 0 || iat == 0 {
+                return Err("nieprawidłowy deskryptor importu PE".into());
+            }
+
+            let dll = image_cstr(m, eff_base, size, name)?.to_ascii_lowercase();
+            let table = if lookup != 0 { lookup } else { iat };
+            if table >= size as u64 || iat >= size as u64 {
+                return Err(format!("tablica importów poza obrazem PE ({dll})"));
+            }
+
+            let width = if is_64 { 8u64 } else { 4u64 };
+            let max_thunks = ((size as u64 - table) / width).min(8192);
+            let mut terminated = false;
+            for k in 0..max_thunks {
+                let thunk_rva = table + width * k;
+                let t = if is_64 {
+                    m.u64(eff_base + thunk_rva)
+                } else {
+                    m.u32(eff_base + thunk_rva) as u64
+                };
+                if t == 0 {
+                    terminated = true;
+                    break;
+                }
+
+                let ordinal_flag = if is_64 { 1u64 << 63 } else { 1u64 << 31 };
+                let f = if t & ordinal_flag != 0 {
+                    format!("#{}", t & 0xffff)
+                } else {
+                    let name_rva = t & (ordinal_flag - 1);
+                    image_cstr(m, eff_base, size, name_rva + 2)?
+                };
+                let slot_rva = iat + width * k;
+                if slot_rva + width > size as u64 {
+                    return Err(format!("slot IAT poza obrazem PE ({dll})"));
+                }
+                let slot = eff_base + slot_rva;
+                if is_64 {
+                    m.w64(slot, import_base + 4 * imports.len() as u64);
+                } else {
+                    m.w32(slot, (import_base + 4 * imports.len() as u64) as u32);
+                }
+                iat_slots.push(slot);
+                imports.push((dll.clone(), f));
+                if imports.len() >= 8192 { break; }
+            }
+            if !terminated && imports.len() < 8192 {
+                return Err(format!("brak terminatora tablicy thunków importu ({dll})"));
+            }
+            desc_off += 20;
         }
-        d += 20;
     }
     let (res, _) = dir(2)?;
     if m.fault.is_some() { return Err("uszkodzony plik PE".into()); }
