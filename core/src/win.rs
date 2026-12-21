@@ -1765,6 +1765,11 @@ impl<'a> Machine<'a> {
                 let p = a[0];
                 if p == 0 || self.mem.u16(p) == 0 { p } else { p + 2 }
             }
+            "CharPrevW" => {
+                let start = a[0];
+                let current = a[1];
+                if start == 0 || current <= start { start } else { current.saturating_sub(2).max(start) }
+            }
             "GetLastError" => self.last_error as u64,
             "SetLastError" => { self.last_error = a[0] as u32; 0 }
             "SetUnhandledExceptionFilter" => 0,
@@ -3387,7 +3392,7 @@ fn stdcall_argc(name: &str) -> usize {
         | "DeleteCriticalSection" | "RegCloseKey" | "GetDC" | "lstrlenW" | "lstrlenA"
         | "GetFileType" | "CharUpperW" | "CharLowerW" | "GetOpenFileNameW" | "GetSaveFileNameW"
         | "GetOpenFileNameA" | "GetSaveFileNameA" | "SHBrowseForFolderW" | "LockResource"
-        | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState"
+        | "GetKeyState" | "GetAsyncKeyState" | "GetCursorPos" | "GetKeyboardState" | "CharPrevW"
         | "SetUnhandledExceptionFilter" | "UnhandledExceptionFilter" | "SetErrorMode" | "CharNextW" | "InterlockedIncrement"
         | "InterlockedDecrement" | "QueryPerformanceCounter" | "QueryPerformanceFrequency"
         | "GetSystemTimeAsFileTime" | "SetEvent" | "ResetEvent" | "UnmapViewOfFile"
