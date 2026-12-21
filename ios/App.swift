@@ -1142,11 +1142,13 @@ struct ContentView: View {
             .pickerStyle(.segmented)
 
             if filteredPrograms.isEmpty {
-                ContentUnavailableView(
-                    "Brak programów",
-                    systemImage: "app.dashed",
-                    description: Text("Nie znaleziono programów \\(selectedArchitecture.rawValue) w folderach Program Files.")
-                )
+                VStack(spacing: 8) {
+                    Image(systemName: "app.dashed").font(.largeTitle).foregroundColor(.secondary)
+                    Text("Brak programów").font(.headline)
+                    Text("Nie znaleziono programów \\(selectedArchitecture.rawValue) w folderach Program Files.")
+                        .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(filteredPrograms, id: \\.self) { exe in
                     Button {
