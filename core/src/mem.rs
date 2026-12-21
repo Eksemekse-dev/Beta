@@ -12,7 +12,13 @@ pub struct Mem {
 
 impl Mem {
     pub fn new() -> Self {
-        Mem { data: vec![0; SIZE], fault: None }
+        // zapas: JIT sprawdza tylko adres początkowy dostępu (do 16 bajtów)
+        Mem { data: vec![0; SIZE + 64], fault: None }
+    }
+
+    /// Adres bloku pamięci w procesie (dla JIT).
+    pub fn host_base(&mut self) -> *mut u8 {
+        self.data.as_mut_ptr()
     }
 
     fn off(&mut self, addr: u64, len: usize) -> Option<usize> {

@@ -1,4 +1,4 @@
-//! Uruchamianie w terminalu: `winlite program.exe katalog_dysku [--auto] [argumenty]`.
+//! Uruchamianie w terminalu: `winlite program.exe katalog_dysku [--auto] [--jit] [argumenty]`.
 //! `--auto` klika domyślny przycisk (ID 1), a po zakończeniu zamyka okno.
 
 use std::io::BufRead;
@@ -40,7 +40,8 @@ impl Host for Term {
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let auto = args.iter().any(|a| a == "--auto");
-    args.retain(|a| a != "--auto");
+    let jit = args.iter().any(|a| a == "--jit");
+    args.retain(|a| a != "--auto" && a != "--jit");
     if args.len() < 2 {
         eprintln!("użycie: winlite program.exe katalog_dysku [--auto] [argumenty]");
         std::process::exit(2);
@@ -48,7 +49,7 @@ fn main() {
     let rest = args[2..].join(" ");
     let start = std::time::Instant::now();
     let mut term = Term { auto, clicks: 0 };
-    match winlite::run(args[0].clone().into(), args[1].clone().into(), &rest, &mut term) {
+    match winlite::run(args[0].clone().into(), args[1].clone().into(), &rest, jit, &mut term) {
         Ok(code) => println!("kod wyjścia {code}, czas {:.1?}", start.elapsed()),
         Err(e) => {
             eprintln!("BŁĄD: {e}");

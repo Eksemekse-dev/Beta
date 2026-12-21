@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod ffi;
 pub mod fs;
+pub mod jit;
 pub mod mem;
 pub mod pe;
 pub mod ui;
@@ -26,7 +27,10 @@ pub trait Host {
 }
 
 /// Uruchamia `exe` z dyskiem `C:` w katalogu `drive`.
-pub fn run(exe: PathBuf, drive: PathBuf, args: &str, host: &mut dyn Host) -> Result<u32, String> {
+/// `use_jit` włącza JIT, o ile system na to pozwala; inaczej działa interpreter.
+pub fn run(exe: PathBuf, drive: PathBuf, args: &str, use_jit: bool, host: &mut dyn Host) -> Result<u32, String> {
     let mut m = win::Machine::new(exe, drive, args, host)?;
+    let jit = use_jit && m.enable_jit();
+    m.log_mode(jit);
     m.run()
 }

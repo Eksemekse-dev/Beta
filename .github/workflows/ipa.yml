@@ -27,8 +27,25 @@ jobs:
           7z x -y -oref "$EXE" > /dev/null
           diff -r ref "drive_c/Program Files/7-Zip"
 
+  jit:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalacja 7-Zip z JIT i bez, na ARM64
+        run: |
+          curl -sSfL -o "$EXE" "$EXE_URL"
+          echo "$EXE_SHA256  $EXE" | shasum -a 256 -c
+          brew list sevenzip >/dev/null 2>&1 || brew install sevenzip
+          7zz x -y -oref "$EXE" > /dev/null
+          cargo build --release
+          for mode in "" --jit; do
+            rm -rf drive_c
+            ./target/release/winlite "$EXE" drive_c --auto $mode | grep -v '^zapis'
+            diff -r ref "drive_c/Program Files/7-Zip"
+          done
+
   ipa:
-    needs: test
+    needs: [test, jit]
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +68,7 @@ jobs:
           xcrun simctl boot "$udid"
           xcrun simctl bootstatus "$udid" -b
           xcrun simctl install "$udid" build/sim/Payload/WinLite.app
-          SIMCTL_CHILD_WINLITE_AUTO=1 xcrun simctl launch "$udid" dev.eksemekse.winlite
+          SIMCTL_CHILD_WINLITE_AUTO=1 SIMCTL_CHILD_WINLITE_JIT=1 xcrun simctl launch "$udid" dev.eksemekse.winlite
           data=$(xcrun simctl get_app_container "$udid" dev.eksemekse.winlite data)
           for _ in $(seq 90); do
             grep -q WINLITE_DONE "$data/Documents/winlite.log" 2>/dev/null && break
@@ -64,6 +81,9 @@ jobs:
           n=$(find "$data/Documents/drive_c/Program Files/7-Zip" -type f | wc -l | tr -d ' ')
           echo "Plików zainstalowanych na iOS: $n"
           test "$n" -eq 106
+          grep -q '^tryb: JIT' "$data/Documents/winlite.log"
+          echo "--- tekst widoczny na ekranie ---"
+          swift ios/ocr.swift screenshot.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:

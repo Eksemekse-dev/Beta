@@ -71,15 +71,26 @@ impl Host for CHost<'_> {
     }
 }
 
+/// Czy JIT jest dostępny (1) czy nie (0).
+#[no_mangle]
+pub extern "C" fn winlite_jit_available() -> i32 {
+    crate::jit::available() as i32
+}
+
 /// Uruchamia program. Zwraca kod wyjścia albo -1 (szczegóły trafiają do `log`).
 ///
 /// # Safety
 /// Wskaźniki muszą być ważnymi napisami C, a `cb` musi żyć przez całe wywołanie.
 #[no_mangle]
-pub unsafe extern "C" fn winlite_run(exe: *const c_char, drive: *const c_char, cb: *const Callbacks) -> i32 {
+pub unsafe extern "C" fn winlite_run(
+    exe: *const c_char,
+    drive: *const c_char,
+    use_jit: i32,
+    cb: *const Callbacks,
+) -> i32 {
     let path = |p: *const c_char| PathBuf::from(CStr::from_ptr(p).to_string_lossy().into_owned());
     let (exe, drive, cb) = (path(exe), path(drive), &*cb);
-    let result = std::panic::catch_unwind(|| crate::run(exe, drive, "", &mut CHost(cb)));
+    let result = std::panic::catch_unwind(|| crate::run(exe, drive, "", use_jit != 0, &mut CHost(cb)));
     match result {
         Ok(Ok(code)) => code as i32,
         Ok(Err(e)) => {

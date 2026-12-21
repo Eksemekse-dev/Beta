@@ -7,6 +7,7 @@ Pierwszy cel: instalator 7-Zip (`7z2602-arm64.exe`).
 
 | Warstwa | Plik |
 |---|---|
+| JIT ARM64 → ARM64 | `core/src/jit.rs` |
 | Loader PE32+ i zasoby | `core/src/pe.rs` |
 | Interpreter AArch64 | `core/src/cpu.rs` |
 | Funkcje Windows (kernel32, user32, advapi32, shell32, ole32) | `core/src/win.rs` |
@@ -14,8 +15,12 @@ Pierwszy cel: instalator 7-Zip (`7z2602-arm64.exe`).
 | Dysk `C:` w piaskownicy | `core/src/fs.rs` |
 | Aplikacja iOS (SwiftUI) | `ios/App.swift` |
 
-iOS nie pozwala wykonywać niepodpisanego kodu, więc instrukcje ARM64 są interpretowane.
-Wykonanie natywne (z JIT) to możliwy późniejszy tryb.
+Domyślnie instrukcje ARM64 są interpretowane, bo iOS nie pozwala wykonywać niepodpisanego kodu.
+Gdy system na to pozwala (debugger/StikDebug), włącza się **JIT** (`core/src/jit.rs`), który tłumaczy
+bloki kodu na natywne z zachowaniem sprawdzania pamięci. Na iOS 26 (urządzenia z TXM) sam debugger
+może nie wystarczyć; ten protokół nie jest jeszcze obsługiwany.
+
+Po „Zainstaluj 7-Zip” otwiera się wirtualny pulpit z oknem instalatora i przeglądarką dysku `C:`.
 
 ## IPA
 
@@ -25,7 +30,7 @@ zainstaluj je przez SideStore, AltStore lub TrollStore. Zainstalowane pliki wida
 ## Na komputerze
 
 ```sh
-cargo run --release -- 7z2602-arm64.exe drive_c --auto
+cargo run --release -- 7z2602-arm64.exe drive_c --auto --jit   # --jit tylko na ARM64
 ```
 
 ## Ograniczenia

@@ -6,6 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 use crate::cpu::Cpu;
+use crate::jit::Jit;
 use crate::mem::{Mem, BASE, SIZE};
 use crate::pe::{self, Image, IMPORT_BASE};
 use crate::ui::{self, Dialog, Kind};
@@ -60,6 +61,7 @@ pub struct Machine<'a> {
     static_strings: HashMap<&'static str, u64>,
     depth: u32,
     pub unknown: Vec<String>,
+    jit: Option<Jit>,
 }
 
 impl<'a> Machine<'a> {
@@ -76,7 +78,7 @@ impl<'a> Machine<'a> {
             exit: None, last_error: 0, heap_next: HEAP_START, free: BTreeMap::new(), sizes: HashMap::new(),
             handles: HashMap::new(), next_handle: 0x100, tls: vec![0; 1088], registry: HashMap::new(),
             reg_keys: HashMap::new(), dialog: None, dlgproc: 0, queue: VecDeque::new(),
-            static_strings: HashMap::new(), depth: 0, unknown: Vec::new(),
+            static_strings: HashMap::new(), depth: 0, unknown: Vec::new(), jit: None,
         };
         for i in 1..=3 {
             m.handles.insert(i, Handle::Std);
@@ -113,10 +115,24 @@ impl<'a> Machine<'a> {
         Ok(m)
     }
 
+    pub fn log_mode(&mut self, jit: bool) {
+        self.host.log(if jit { "tryb: JIT" } else { "tryb: interpreter" });
+    }
+
+    /// Włącza JIT, jeśli system na to pozwala.
+    pub fn enable_jit(&mut self) -> bool {
+        self.jit = Jit::new(self.img.size);
+        self.jit.is_some()
+    }
+
     /// Uruchamia program od punktu wejścia; zwraca kod wyjścia.
     pub fn run(&mut self) -> Result<u32, String> {
         let peb = self.mem.u64(self.cpu.x[18] + 0x60);
         let r = self.call(self.img.entry, &[peb])?;
+        if let Some(j) = &self.jit {
+            let line = format!("bloki JIT: {}", j.blocks);
+            self.host.log(&line);
+        }
         Ok(self.exit.unwrap_or(r as u32))
     }
 
@@ -138,7 +154,7 @@ impl<'a> Machine<'a> {
                 let r = self.api(&name, a)?;
                 self.cpu.x[0] = r;
                 self.cpu.pc = ret;
-            } else {
+            } else if !self.jit.as_mut().is_some_and(|j| j.run(&mut self.cpu, &mut self.mem)) {
                 self.cpu.step(&mut self.mem)?;
             }
             if let Some(a) = self.mem.fault {

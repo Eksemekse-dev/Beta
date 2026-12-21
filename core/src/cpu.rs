@@ -3,6 +3,7 @@
 use crate::mem::Mem;
 
 #[derive(Clone)]
+#[repr(C)]
 pub struct Cpu {
     pub x: [u64; 31],
     pub sp: u64,
