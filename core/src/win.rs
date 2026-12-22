@@ -119,7 +119,7 @@ enum Handle {
     Mapping,
     Snapshot,
     Thread { exit_code: u32 },
-    SuspendedThread { start: u64, param: u64, tid: u32 },
+    SuspendedThread { start: u64, param: u64, _tid: u32 },
     Process { exit_code: u32 },
 }
 
@@ -164,7 +164,7 @@ pub struct Machine<'a> {
     depth: u32,
     in_thread_depth: u32,
     thread_exit: Option<u32>,
-    init_args: String,
+    _init_args: String,
     pub unknown: Vec<String>,
     jit: Option<Jit>,
     start_instant: std::time::Instant,
@@ -350,7 +350,7 @@ impl<'a> Machine<'a> {
             depth: 0,
             in_thread_depth: 0,
             thread_exit: None,
-            init_args: args.to_string(),
+            _init_args: args.to_string(),
             unknown: Vec::new(),
             jit: None,
             start_instant: std::time::Instant::now(),
@@ -2686,7 +2686,7 @@ impl<'a> Machine<'a> {
                 let tid = 1002 + self.in_thread_depth;
                 if a[5] != 0 { self.mem.w32(a[5], tid); }
                 if a[4] & 0x0000_0004 != 0 {
-                    self.add_handle(Handle::SuspendedThread { start: a[2], param: a[3], tid })
+                    self.add_handle(Handle::SuspendedThread { start: a[2], param: a[3], _tid: tid })
                 } else {
                     let code = self.run_thread(a[2], a[3])?;
                     self.add_handle(Handle::Thread { exit_code: code })
@@ -3346,7 +3346,7 @@ impl<'a> Machine<'a> {
                 if name == "RegCreateKeyW" {
                     self.reg_open(p, a[2])
                 } else {
-                    if a[8] != 0 { self.mem.w32(a[8], if existed { 2 } else { 1 }); }
+                    let disp = self.stack_arg(8); if disp != 0 { self.mem.w32(disp, if existed { 2 } else { 1 }); }
                     self.reg_open(p, a[7])
                 }
             }
@@ -3357,7 +3357,7 @@ impl<'a> Machine<'a> {
                 if name == "RegCreateKeyA" {
                     self.reg_open(p, a[2])
                 } else {
-                    if a[8] != 0 { self.mem.w32(a[8], if existed { 2 } else { 1 }); }
+                    let disp = self.stack_arg(8); if disp != 0 { self.mem.w32(disp, if existed { 2 } else { 1 }); }
                     self.reg_open(p, a[7])
                 }
             }
@@ -3520,8 +3520,10 @@ impl<'a> Machine<'a> {
                 if a[4] != 0 { self.mem.w32(a[4], subs.len() as u32); }
                 if a[5] != 0 { self.mem.w32(a[5], subs.iter().map(|s| s.len()).max().unwrap_or(0) as u32); }
                 if a[7] != 0 { self.mem.w32(a[7], vals.len() as u32); }
-                if a[8] != 0 { self.mem.w32(a[8], vals.iter().map(|(n, _, _)| n.len()).max().unwrap_or(0) as u32); }
-                if a[9] != 0 { self.mem.w32(a[9], vals.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0) as u32); }
+                let max_vname = self.stack_arg(8);
+                let max_vdata = self.stack_arg(9);
+                if max_vname != 0 { self.mem.w32(max_vname, vals.iter().map(|(n, _, _)| n.len()).max().unwrap_or(0) as u32); }
+                if max_vdata != 0 { self.mem.w32(max_vdata, vals.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0) as u32); }
                 0
             }
             "RegCloseKey" => 0,
@@ -5075,7 +5077,7 @@ impl<'a> Machine<'a> {
             "RtlNtStatusToDosError" => 0,
             "IsUserAnAdmin" | "AllocateAndInitializeSid" | "CheckTokenMembership" | "FreeSid" => {
                 if name == "CheckTokenMembership" && a[2] != 0 { self.mem.w32(a[2], 1); }
-                if name == "AllocateAndInitializeSid" && a[10] != 0 { let p = self.alloc(16); self.wptr(a[10], p); }
+                if name == "AllocateAndInitializeSid" { let psid = self.stack_arg(10); if psid != 0 { let p = self.alloc(16); self.wptr(psid, p); } }
                 1
             }
             "GetFileVersionInfoSizeW" | "GetFileVersionInfoSizeA" => {
@@ -5463,7 +5465,7 @@ impl<'a> Machine<'a> {
                 let suspended = a[4] & 4 != 0;
                 if a[5] != 0 { self.mem.w32(a[5], tid); }
                 if suspended {
-                    self.add_handle(Handle::SuspendedThread { start: entry, param: arg, tid })
+                    self.add_handle(Handle::SuspendedThread { start: entry, param: arg, _tid: tid })
                 } else {
                     let code = self.run_thread(entry, arg)?;
                     self.add_handle(Handle::Thread { exit_code: code })
