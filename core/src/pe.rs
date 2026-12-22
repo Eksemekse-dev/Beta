@@ -303,10 +303,12 @@ pub fn inspect_with_len(file: &[u8], total_file_len: u64, overlay_head: &[u8]) -
     }
 
     let overlay_bytes = (total_file_len as usize).saturating_sub(max_raw_end);
-    let overlay_slice = if max_raw_end < file.len() {
+    let overlay_slice = if !overlay_head.is_empty() {
+        overlay_head
+    } else if max_raw_end < file.len() {
         &file[max_raw_end..file.len().min(max_raw_end.saturating_add(256 << 10))]
     } else {
-        overlay_head
+        &[]
     };
     let overlay_7z_offset = find_bytes(overlay_slice, b"7z\xbc\xaf\x27\x1c").map(|o| max_raw_end + o);
 
