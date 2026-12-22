@@ -5075,7 +5075,7 @@ impl<'a> Machine<'a> {
             "RtlNtStatusToDosError" => 0,
             "IsUserAnAdmin" | "AllocateAndInitializeSid" | "CheckTokenMembership" | "FreeSid" => {
                 if name == "CheckTokenMembership" && a[2] != 0 { self.mem.w32(a[2], 1); }
-                if name == "AllocateAndInitializeSid" && a[10] != 0 { self.wptr(a[10], self.alloc(16)); }
+                if name == "AllocateAndInitializeSid" && a[10] != 0 { let p = self.alloc(16); self.wptr(a[10], p); }
                 1
             }
             "GetFileVersionInfoSizeW" | "GetFileVersionInfoSizeA" => {
@@ -5362,7 +5362,7 @@ impl<'a> Machine<'a> {
             }
             "SendMessageTimeoutW" | "SendMessageTimeoutA" => {
                 let r = self.send(a[0], a[1] as u32, a[2], a[3])?;
-                if self.stack_arg(6) != 0 { self.wptr(self.stack_arg(6), r); }
+                let out_p = self.stack_arg(6); if out_p != 0 { self.wptr(out_p, r); }
                 1
             }
             "RegisterWindowMessageW" | "RegisterWindowMessageA" => {
@@ -5547,7 +5547,7 @@ impl<'a> Machine<'a> {
             }
             "_stricmp" | "stricmp" => self.cstr(a[0]).to_ascii_lowercase().cmp(&self.cstr(a[1]).to_ascii_lowercase()) as i32 as u64,
             "wcsicmp" => self.mem.wstr(a[0]).to_lowercase().cmp(&self.mem.wstr(a[1]).to_lowercase()) as i32 as u64,
-            "_strdup" => self.new_cstr(&self.cstr(a[0])),
+            "_strdup" => { let s = self.cstr(a[0]); self.new_cstr(&s) },
             "_wcsdup" => {
                 let s = self.mem.wstr(a[0]);
                 self.new_wstr(&s)
