@@ -560,7 +560,7 @@ struct AppWindowView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color.white)
                 } else {
-                    DialogView(session: session, dialog: dialog, scale: 1.0)
+                    DialogView(session: session, dialog: dialog, scale: 1.0, canvasSize: CGSize(width: winW, height: winH))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 ForEach(statusBars) { sb in
@@ -637,9 +637,17 @@ struct DialogView: View {
     @ObservedObject var session: Session
     let dialog: Dialog
     let scale: CGFloat
-    let canvasSize: CGSize
+    var canvasSize: CGSize? = nil
+
+    init(session: Session, dialog: Dialog, scale: CGFloat, canvasSize: CGSize? = nil) {
+        self.session = session
+        self.dialog = dialog
+        self.scale = scale
+        self.canvasSize = canvasSize
+    }
 
     var body: some View {
+        let size = canvasSize ?? CGSize(width: max(dialog.w * scale, 160), height: max(dialog.h * scale, 60))
         ZStack(alignment: .topLeading) {
             ForEach(dialog.controls.indices, id: \.self) { i in
                 let c = dialog.controls[i]
@@ -657,7 +665,7 @@ struct DialogView: View {
                 }
             }
         }
-        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
     }
 
     @ViewBuilder
