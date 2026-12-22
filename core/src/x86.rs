@@ -2087,45 +2087,6 @@ impl X86Cpu {
                 }
                 self.set_reg(reg, 32, m, p.has_rex);
             }
-            // PAND / PANDN / POR / PXOR
-            0xdb | 0xdf | 0xeb | 0xef => {
-                let (reg, rm) = self.decode_rm(mem, p, 0);
-                let a = self.xmm[reg & 15];
-                let b = self.read_xmm_rm(mem, rm);
-                self.xmm[reg & 15] = match op2 {
-                    0xdb => a & b,
-                    0xdf => (!a) & b,
-                    0xeb => a | b,
-                    _ => a ^ b,
-                };
-            }
-            // PADDD / PADDQ / PSUBD / PSUBQ
-            0xd4 | 0xfe | 0xfb | 0xfa => {
-                let (reg, rm) = self.decode_rm(mem, p, 0);
-                let a = self.xmm[reg & 15];
-                let b = self.read_xmm_rm(mem, rm);
-                let out = match op2 {
-                    0xd4 => (a as u64).wrapping_add(b as u64) as u128 | (((a >> 64) as u64).wrapping_add((b >> 64) as u64) as u128) << 64,
-                    0xfb => (a as u64).wrapping_sub(b as u64) as u128 | (((a >> 64) as u64).wrapping_sub((b >> 64) as u64) as u128) << 64,
-                    0xfe => {
-                        let mut r = 0u128;
-                        for i in 0..4 {
-                            let v = ((a >> (32*i)) as u32).wrapping_add((b >> (32*i)) as u32);
-                            r |= (v as u128) << (32*i);
-                        }
-                        r
-                    }
-                    _ => {
-                        let mut r = 0u128;
-                        for i in 0..4 {
-                            let v = ((a >> (32*i)) as u32).wrapping_sub((b >> (32*i)) as u32);
-                            r |= (v as u128) << (32*i);
-                        }
-                        r
-                    }
-                };
-                self.xmm[reg & 15] = out;
-            }
             _ => return Err(format!("nieobsługiwany opkod x86 0x0f {op2:#04x} pod {start_ip:#x}")),
         }
         Ok(())

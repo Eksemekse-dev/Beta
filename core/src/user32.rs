@@ -468,6 +468,7 @@ impl UserState {
         self.collect_controls(hwnd, 0, 0, top.visible, top.enabled, &mut controls, 0);
         Some(Dialog {
             title: top.title.clone(),
+            style: top.style,
             w: top.w.max(1),
             h: top.h.max(1),
             is_pixels: !top.is_dialog,

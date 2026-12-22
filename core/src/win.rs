@@ -4831,7 +4831,7 @@ impl<'a> Machine<'a> {
                 let def = if a[2] != 0 { self.mem.wstr(a[2]) } else { String::new() };
                 let fname = if a[5] != 0 { self.mem.wstr(a[5]) } else { String::new() };
                 let val = if let (Some(s), Some(k)) = (sec, key) {
-                    self.ini_read(&fname, &s, &k).unwrap_or(def)
+                    self.ini_read(&fname, &s, Some(&k)).unwrap_or(def)
                 } else { def };
                 self.mem.put_wstr(a[3], &val, a[4] as u32 as usize) as u64
             }
@@ -4841,7 +4841,7 @@ impl<'a> Machine<'a> {
                 let def = if a[2] != 0 { self.cstr(a[2]) } else { String::new() };
                 let fname = if a[5] != 0 { self.cstr(a[5]) } else { String::new() };
                 let val = if let (Some(s), Some(k)) = (sec, key) {
-                    self.ini_read(&fname, &s, &k).unwrap_or(def)
+                    self.ini_read(&fname, &s, Some(&k)).unwrap_or(def)
                 } else { def };
                 self.put_cstr(a[3], &val, a[4] as u32 as usize) as u64
             }
@@ -4863,7 +4863,7 @@ impl<'a> Machine<'a> {
                 let sec = self.mem.wstr(a[0]);
                 let key = self.mem.wstr(a[1]);
                 let fname = self.mem.wstr(a[3]);
-                self.ini_read(&fname, &sec, &key)
+                self.ini_read(&fname, &sec, Some(&key))
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .map(|v| v as u32 as u64)
                     .unwrap_or(a[2] as u32 as u64)
@@ -4872,7 +4872,7 @@ impl<'a> Machine<'a> {
                 let sec = self.cstr(a[0]);
                 let key = self.cstr(a[1]);
                 let fname = self.cstr(a[3]);
-                self.ini_read(&fname, &sec, &key)
+                self.ini_read(&fname, &sec, Some(&key))
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .map(|v| v as u32 as u64)
                     .unwrap_or(a[2] as u32 as u64)
@@ -5371,20 +5371,33 @@ impl<'a> Machine<'a> {
                 (0xC000 | (h & 0x3FFF)) as u64
             }
             "DrawTextA" => {
-                let s = self.cstr(a[1]);
-                let (l, t, r, _) = self.read_rect(a[2]);
+                let bytes = self.bytes_arg(a[1], a[2] as i32);
+                let s = String::from_utf8_lossy(&bytes).into_owned();
+                let (l, t, r, b) = self.read_rect(a[3]);
                 let fmt = a[4] as u32;
-                let w = s.chars().count() as i32 * 7;
+                let scale = self.gdi.font_scale(a[0]);
+                let (tw, th) = gdi32::measure_text(&s, scale);
                 if fmt & 0x0400 != 0 {
-                    self.write_rect(a[2], l, t, l + w.max(r - l), t + 18);
+                    self.write_rect(a[3], l, t, l + tw, t + th);
                 } else {
-                    self.gdi.text_out(a[0], l, t, &s);
+                    let tx = if fmt & 1 != 0 { l + ((r - l - tw) / 2).max(0) }
+                        else if fmt & 2 != 0 { (r - tw).max(l) } else { l };
+                    let ty = if fmt & 4 != 0 && fmt & 0x20 != 0 { t + ((b - t - th) / 2).max(0) } else { t };
+                    let dc = self.gdi.dcs.get(&a[0]).cloned();
+                    let fg = dc.as_ref().map_or(0, |d| d.text_color);
+                    let bg = dc.as_ref().and_then(|d| (d.bk_mode == gdi32::OPAQUE).then_some(d.bk_color));
+                    self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_text(tx + ox, ty + oy, &s, fg, bg, scale));
                 }
-                16
+                th as u64
             }
             "TextOutA" => {
-                let s = self.cstr(a[3]);
-                self.gdi.text_out(a[0], a[1] as i32, a[2] as i32, &s);
+                let bytes = self.bytes_arg(a[3], a[4] as i32);
+                let s = String::from_utf8_lossy(&bytes).into_owned();
+                let scale = self.gdi.font_scale(a[0]);
+                let dc = self.gdi.dcs.get(&a[0]).cloned();
+                let fg = dc.as_ref().map_or(0, |d| d.text_color);
+                let bg = dc.as_ref().and_then(|d| (d.bk_mode == gdi32::OPAQUE).then_some(d.bk_color));
+                self.with_dc_fb(a[0], |fb, (ox, oy)| fb.draw_text(a[1] as i32 + ox, a[2] as i32 + oy, &s, fg, bg, scale));
                 1
             }
             "GetTextExtentPoint32A" | "GetTextExtentPointA" | "GetTextExtentPointW" => {
@@ -5410,21 +5423,24 @@ impl<'a> Machine<'a> {
                 }
                 1
             }
-            "CreateFontA" => self.gdi.add_obj(GdiObj::Font {
-                height: a[0] as i32,
-                name: self.cstr(self.stack_arg(13)),
-            }),
-            "CreateFontIndirectA" => self.gdi.add_obj(GdiObj::Font {
-                height: self.mem.u32(a[0]) as i32,
-                name: self.cstr(a[0] + 28),
-            }),
+            "CreateFontA" => {
+                let face_ptr = self.stack_arg(13);
+                let face = if face_ptr != 0 { self.cstr(face_ptr) } else { "Segoe UI".into() };
+                self.gdi.add_obj(GdiObj::Font { height: a[0] as i32, weight: a[4] as i32, face })
+            }
+            "CreateFontIndirectA" => {
+                let h = self.mem.u32(a[0]) as i32;
+                let w = self.mem.u32(a[0] + 16) as i32;
+                let face = self.cstr(a[0] + 28);
+                self.gdi.add_obj(GdiObj::Font { height: h, weight: w, face })
+            }
             "GetObjectA" => {
                 if let Some(obj) = self.gdi.objects.get(&a[0]).cloned() {
                     if a[2] != 0 {
                         match obj {
-                            GdiObj::Bitmap { w, h, .. } => {
-                                self.mem.w32(a[2] + 4, w as u32);
-                                self.mem.w32(a[2] + 8, h as u32);
+                            GdiObj::Bitmap(fb) => {
+                                self.mem.w32(a[2] + 4, fb.w);
+                                self.mem.w32(a[2] + 8, fb.h);
                                 self.mem.w16(a[2] + 18, 32);
                                 return Ok(24);
                             }
@@ -5441,26 +5457,21 @@ impl<'a> Machine<'a> {
             "Polygon" | "Polyline" | "RoundRect" | "DrawFocusRect" | "DrawIcon" | "DrawIconEx" => 1,
             "InitCommonControls" => 0,
             "_beginthreadex" => {
-                let tid = self.next_handle + 0x1000;
-                self.next_handle += 4;
-                let h = self.add_handle(Handle::Thread(tid));
+                let tid = 1002 + self.in_thread_depth;
                 let entry = a[2];
                 let arg = a[3];
                 let suspended = a[4] & 4 != 0;
-                if a[5] != 0 { self.mem.w32(a[5], tid as u32); }
+                if a[5] != 0 { self.mem.w32(a[5], tid); }
                 if suspended {
-                    self.handles.insert(h, Handle::SuspendedThread { entry, arg, tid });
-                } else if entry != 0 {
-                    let _ = self.run_thread(entry, arg);
+                    self.add_handle(Handle::SuspendedThread { start: entry, param: arg, tid })
+                } else {
+                    let code = self.run_thread(entry, arg)?;
+                    self.add_handle(Handle::Thread { exit_code: code })
                 }
-                h
             }
             "_beginthread" => {
-                let h = self.add_handle(Handle::Thread(self.next_handle + 0x1000));
-                if a[0] != 0 {
-                    let _ = self.run_thread(a[0], a[2]);
-                }
-                h
+                let code = if a[0] != 0 { self.run_thread(a[0], a[2])? } else { 0 };
+                self.add_handle(Handle::Thread { exit_code: code })
             }
             "_endthread" | "_endthreadex" => {
                 self.thread_exit = Some(if name == "_endthreadex" { a[0] as u32 } else { 0 });
@@ -5900,18 +5911,18 @@ mod tests {
 
     #[test]
     fn test_wildcard_match() {
-        assert!(wildcard_match("setup.exe", "*.exe"));
-        assert!(wildcard_match("FOO.TXT", "foo.???"));
-        assert!(!wildcard_match("foo.txt", "foo.??"));
-        assert!(wildcard_match("anything", "*"));
+        assert!(Machine::wildcard_match("*.exe", "setup.exe"));
+        assert!(Machine::wildcard_match("foo.???", "foo.txt"));
+        assert!(!Machine::wildcard_match("foo.??", "foo.txt"));
+        assert!(Machine::wildcard_match("*", "anything"));
     }
 
     #[test]
     fn test_split_cmd_line() {
-        let (exe, args) = split_cmd_line("\"C:\\Program Files\\app.exe\" /S /D=C:\\Out");
+        let (exe, args) = Machine::split_cmd_line("\"C:\\Program Files\\app.exe\" /S /D=C:\\Out");
         assert_eq!(exe, "C:\\Program Files\\app.exe");
         assert_eq!(args, "/S /D=C:\\Out");
-        let (exe2, args2) = split_cmd_line("installer.exe --auto");
+        let (exe2, args2) = Machine::split_cmd_line("installer.exe --auto");
         assert_eq!(exe2, "installer.exe");
         assert_eq!(args2, "--auto");
     }
