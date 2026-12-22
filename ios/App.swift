@@ -43,6 +43,9 @@ struct Control: Identifiable {
     var statusParts: [String] = []
     var listColumns: [String] = []
     var listItems: [ListRow] = []
+    var selectedIndex: Int = -1
+    var multiline = false
+    var readonly = false
 }
 
 struct Dialog {
@@ -87,6 +90,12 @@ struct Dialog {
                     isSeparator: f[4] == "1"))
             } else if f.first == "sb", f.count >= 3, !controls.isEmpty {
                 controls[controls.count - 1].statusParts.append(f[2])
+            } else if f.first == "sel", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].selectedIndex = Int(f[2]) ?? -1
+            } else if f.first == "multi", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].multiline = f[2] == "1"
+            } else if f.first == "ro", f.count >= 3, !controls.isEmpty {
+                controls[controls.count - 1].readonly = f[2] == "1"
             } else if f.first == "col", f.count >= 3, !controls.isEmpty {
                 controls[controls.count - 1].listColumns.append(f[2])
             } else if f.first == "item", f.count >= 6, !controls.isEmpty {
@@ -613,14 +622,97 @@ struct DialogView: View {
             ProgressView(value: min(max(c.progPos, c.progMin), c.progMax), total: c.progMax)
                 .progressViewStyle(.linear)
         case "edit":
-            TextField("", text: Binding(
-                get: { session.dialog.flatMap { $0.controls.indices.contains(i) ? $0.controls[i].text : nil } ?? "" },
-                set: { if session.dialog?.controls.indices.contains(i) == true { session.dialog?.controls[i].text = $0 } }))
-                .padding(.horizontal, 3)
-                .frame(maxHeight: .infinity)
+            if c.readonly && (c.multiline || c.h > 30) {
+                ScrollView {
+                    Text(c.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.white)
                 .border(Color.gray)
-                .disableAutocorrection(true)
+            } else if c.multiline {
+                TextEditor(text: Binding(
+                    get: { session.dialog.flatMap { $0.controls.indices.contains(i) ? $0.controls[i].text : nil } ?? "" },
+                    set: { if !c.readonly, session.dialog?.controls.indices.contains(i) == true { session.dialog?.controls[i].text = $0 } }))
+                    .padding(2)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.white)
+                    .border(Color.gray)
+                    .disableAutocorrection(true)
+            } else {
+                TextField("", text: Binding(
+                    get: { session.dialog.flatMap { $0.controls.indices.contains(i) ? $0.controls[i].text : nil } ?? "" },
+                    set: { if !c.readonly, session.dialog?.controls.indices.contains(i) == true { session.dialog?.controls[i].text = $0 } }))
+                    .padding(.horizontal, 3)
+                    .frame(maxHeight: .infinity)
+                    .background(Color.white)
+                    .border(Color.gray)
+                    .disableAutocorrection(true)
+            }
+        case "listbox", "treeview":
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(c.listItems) { row in
+                        let sel = row.selected || row.id == c.selectedIndex
+                        Text(row.cols.first ?? "")
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(sel ? Color.accentColor.opacity(0.22) : Color.clear)
+                            .contentShape(Rectangle())
+                            .onTapGesture(count: 2) {
+                                session.activateItem(c.id, index: row.id)
+                            }
+                            .onTapGesture {
+                                session.selectItem(c.id, index: row.id)
+                            }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.white)
+            .border(Color.gray)
+        case "combobox":
+            Menu {
+                ForEach(c.listItems) { row in
+                    Button(row.cols.first ?? "") {
+                        session.selectItem(c.id, index: row.id)
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(c.listItems.first(where: { $0.id == c.selectedIndex || $0.selected })?.cols.first ?? label)
+                        .lineLimit(1)
+                        .foregroundColor(.black)
+                    Spacer()
+                    Image(systemName: "chevron.down").foregroundColor(.gray)
+                }
+                .padding(.horizontal, 4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.white)
+                .border(Color.gray)
+            }
+        case "tab":
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(c.listItems) { row in
+                        let sel = row.selected || row.id == c.selectedIndex
+                        Button {
+                            session.selectItem(c.id, index: row.id)
+                        } label: {
+                            Text(row.cols.first ?? "")
+                                .lineLimit(1)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(sel ? Color.white : Color(white: 0.85))
+                                .border(Color.gray)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
         default:
             Text(label)
         }
@@ -952,10 +1044,19 @@ struct Desktop: View {
 }
 
 enum WinLiteArchitecture: String, CaseIterable, Identifiable {
+    case all = "Wszystkie"
+    case x86 = "x86"
     case x64 = "x64"
     case arm64 = "ARM64"
     var id: String { rawValue }
-    var machine: UInt16 { self == .x64 ? 0x8664 : 0xAA64 }
+    func matches(_ machine: UInt16?) -> Bool {
+        switch self {
+        case .all: return true
+        case .x86: return machine == 0x014C
+        case .x64: return machine == 0x8664
+        case .arm64: return machine == 0xAA64
+        }
+    }
 }
 
 struct ContentView: View {
@@ -963,6 +1064,7 @@ struct ContentView: View {
     @State private var importing = false
     @State private var selectedTab = 0
     @State private var selectedArchitecture: WinLiteArchitecture = .arm64
+    @State private var programArchFilter: WinLiteArchitecture = .all
     @State private var architectureError: String?
     @State private var installedPrograms: [URL] = []
 
@@ -1002,10 +1104,23 @@ struct ContentView: View {
     }
 
     private func refreshPrograms() {
-        let roots = [
+        var roots = [
             Session.drive.appendingPathComponent("Program Files"),
             Session.drive.appendingPathComponent("Program Files (x86)")
         ]
+        if let topEntries = try? FileManager.default.contentsOfDirectory(
+            at: Session.drive,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for dir in topEntries {
+                let name = dir.lastPathComponent.lowercased()
+                if name != "windows" && name != "temp" && name != "program files" && name != "program files (x86)" {
+                    roots.append(dir)
+                }
+            }
+        }
+        var seen = Set<String>()
         var found: [URL] = []
         for root in roots where FileManager.default.fileExists(atPath: root.path) {
             if let enumerator = FileManager.default.enumerator(
@@ -1015,7 +1130,10 @@ struct ContentView: View {
             ) {
                 for case let url as URL in enumerator {
                     if url.pathExtension.lowercased() == "exe" {
-                        found.append(url)
+                        let key = url.standardizedFileURL.path
+                        if seen.insert(key).inserted {
+                            found.append(url)
+                        }
                     }
                 }
             }
@@ -1037,7 +1155,7 @@ struct ContentView: View {
     }
 
     private var filteredPrograms: [URL] {
-        installedPrograms.filter { peMachine($0) == selectedArchitecture.machine }
+        installedPrograms.filter { programArchFilter.matches(peMachine($0)) }
     }
 
     private var launcher: some View {
@@ -1094,7 +1212,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Wybierz architekturę instalatora").font(.headline)
             Picker("Architektura", selection: $selectedArchitecture) {
-                ForEach(WinLiteArchitecture.allCases) { arch in
+                ForEach([WinLiteArchitecture.x86, .x64, .arm64]) { arch in
                     Text(arch.rawValue).tag(arch)
                 }
             }
@@ -1132,7 +1250,7 @@ struct ContentView: View {
     private var programsTab: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Zainstalowane programy").font(.headline)
-            Picker("Architektura", selection: $selectedArchitecture) {
+            Picker("Architektura", selection: $programArchFilter) {
                 ForEach(WinLiteArchitecture.allCases) { arch in
                     Text(arch.rawValue).tag(arch)
                 }
@@ -1143,7 +1261,7 @@ struct ContentView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "app.dashed").font(.largeTitle).foregroundColor(.secondary)
                     Text("Brak programów").font(.headline)
-                    Text("Nie znaleziono programów \(selectedArchitecture.rawValue) w folderach Program Files.")
+                    Text("Nie znaleziono programów (\(programArchFilter.rawValue)) na dysku C:.")
                         .font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

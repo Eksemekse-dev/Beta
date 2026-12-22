@@ -1,10 +1,11 @@
 //! Loader plików PE32+ ARM64 oraz odczyt zasobów (dialogi, menu, napisy, bitmapy, ikony, akceleratory).
 
+use std::collections::HashMap;
 use crate::mem::{Mem, BASE, BASE32};
 
 pub const IMPORT_BASE: u64 = 0xffff_0000_0000_0000;
 pub const IMPORT_BASE32: u64 = 0x7000_0000;
-const MAX_IMAGE: usize = 64 << 20;
+const MAX_IMAGE: usize = 128 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
@@ -39,6 +40,23 @@ pub const RT_GROUP_CURSOR: u32 = 12;
 pub const RT_GROUP_ICON: u32 = 14;
 pub const RT_VERSION: u32 = 16;
 
+#[derive(Clone, Debug, Default)]
+pub struct Exports {
+    pub names: HashMap<String, u64>,
+    pub ordinals: HashMap<u16, u64>,
+    pub forwarded_names: HashMap<String, String>,
+    pub forwarded_ordinals: HashMap<u16, String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TlsInfo {
+    pub start_va: u64,
+    pub end_va: u64,
+    pub index_va: u64,
+    pub size_of_zero_fill: u32,
+    pub callbacks: Vec<u64>,
+}
+
 pub struct Image {
     pub arch: Arch,
     pub load_base: u64,
@@ -50,6 +68,8 @@ pub struct Image {
     /// Adresy slotów IAT odpowiadające wpisom w `imports`.
     pub iat_slots: Vec<u64>,
     pub resources: u64,
+    pub exports: Exports,
+    pub tls: Option<TlsInfo>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -275,6 +295,16 @@ pub fn load(file: &[u8], m: &mut Mem) -> Result<Image, String> {
 }
 
 pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String> {
+    load_at_ex(file, m, load_base, 0, 0)
+}
+
+pub fn load_at_ex(
+    file: &[u8],
+    m: &mut Mem,
+    load_base: u64,
+    override_import_base: u64,
+    import_start: usize,
+) -> Result<Image, String> {
     if file.get(..2) != Some(b"MZ") { return Err("to nie jest plik .exe".into()); }
     let pe = le32(file, 0x3c)? as usize;
     if le32(file, pe)? != 0x4550 { return Err("brak nagłówka PE".into()); }
@@ -303,7 +333,13 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
     let headers = le32(file, opt + 60)? as usize;
     if size > MAX_IMAGE || headers > size { return Err("obraz programu jest za duży".into()); }
     let eff_base = if !is_64 && load_base > 0xffff_ffff { BASE32 } else { load_base };
-    let import_base = if is_64 { IMPORT_BASE } else { IMPORT_BASE32 };
+    let import_base = if override_import_base != 0 {
+        override_import_base
+    } else if is_64 {
+        IMPORT_BASE
+    } else {
+        IMPORT_BASE32
+    };
     m.write_bytes(eff_base, &file[..headers.min(file.len())]);
     for s in 0..nsec {
         let h = sec + 40 * s;
@@ -411,10 +447,11 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
                     return Err(format!("slot IAT poza obrazem PE ({dll})"));
                 }
                 let slot = eff_base + slot_rva;
+                let thunk_addr = import_base + 4 * (import_start + imports.len()) as u64;
                 if is_64 {
-                    m.w64(slot, import_base + 4 * imports.len() as u64);
+                    m.w64(slot, thunk_addr);
                 } else {
-                    m.w32(slot, (import_base + 4 * imports.len() as u64) as u32);
+                    m.w32(slot, thunk_addr as u32);
                 }
                 iat_slots.push(slot);
                 imports.push((dll.clone(), f));
@@ -426,17 +463,98 @@ pub fn load_at(file: &[u8], m: &mut Mem, load_base: u64) -> Result<Image, String
             desc_off += 20;
         }
     }
+    // Katalog eksportów (DataDirectory[0])
+    let mut exports = Exports::default();
+    let (exp_rva, exp_len) = dir(0)?;
+    if exp_rva != 0 && exp_len >= 40 && exp_rva + 40 <= size as u64 {
+        let ed = eff_base + exp_rva;
+        let ord_base = m.u32(ed + 16);
+        let num_funcs = m.u32(ed + 20).min(16384);
+        let num_names = m.u32(ed + 24).min(16384);
+        let addr_funcs = m.u32(ed + 28) as u64;
+        let addr_names = m.u32(ed + 32) as u64;
+        let addr_ords = m.u32(ed + 36) as u64;
+        if addr_funcs != 0 && addr_funcs + 4 * num_funcs as u64 <= size as u64 {
+            for i in 0..num_funcs {
+                let frva = m.u32(eff_base + addr_funcs + 4 * i as u64) as u64;
+                if frva == 0 { continue; }
+                let ord = ord_base.wrapping_add(i) as u16;
+                if frva >= exp_rva && frva < exp_rva + exp_len {
+                    if let Ok(fwd) = image_cstr(m, eff_base, size, frva) {
+                        exports.forwarded_ordinals.insert(ord, fwd);
+                    }
+                } else if frva < size as u64 {
+                    exports.ordinals.insert(ord, eff_base + frva);
+                }
+            }
+            if addr_names != 0 && addr_ords != 0
+                && addr_names + 4 * num_names as u64 <= size as u64
+                && addr_ords + 2 * num_names as u64 <= size as u64
+            {
+                for j in 0..num_names {
+                    let nrva = m.u32(eff_base + addr_names + 4 * j as u64) as u64;
+                    let idx = m.u16(eff_base + addr_ords + 2 * j as u64) as u32;
+                    if idx >= num_funcs { continue; }
+                    if let Ok(name) = image_cstr(m, eff_base, size, nrva) {
+                        let ord = ord_base.wrapping_add(idx) as u16;
+                        if let Some(&va) = exports.ordinals.get(&ord) {
+                            exports.names.insert(name, va);
+                        } else if let Some(fwd) = exports.forwarded_ordinals.get(&ord).cloned() {
+                            exports.forwarded_names.insert(name, fwd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Katalog TLS (DataDirectory[9])
+    let mut tls = None;
+    let (tls_rva, tls_len) = dir(9)?;
+    let tls_min = if is_64 { 40 } else { 24 };
+    if tls_rva != 0 && tls_len >= tls_min && tls_rva + tls_min <= size as u64 {
+        let td = eff_base + tls_rva;
+        let (start_va, end_va, index_va, cb_va, zfill) = if is_64 {
+            (m.u64(td), m.u64(td + 8), m.u64(td + 16), m.u64(td + 24), m.u32(td + 32))
+        } else {
+            (m.u32(td) as u64, m.u32(td + 4) as u64, m.u32(td + 8) as u64, m.u32(td + 12) as u64, m.u32(td + 16))
+        };
+        let mut callbacks = Vec::new();
+        if cb_va != 0 && m.is_valid_range(cb_va, if is_64 { 8 } else { 4 }) {
+            for k in 0..64u64 {
+                let ptr_addr = cb_va + k * if is_64 { 8 } else { 4 };
+                let cb = if is_64 {
+                    m.try_u64(ptr_addr).unwrap_or(0)
+                } else {
+                    m.try_u32(ptr_addr).unwrap_or(0) as u64
+                };
+                if cb == 0 { break; }
+                callbacks.push(cb);
+            }
+        }
+        tls = Some(TlsInfo {
+            start_va,
+            end_va,
+            index_va,
+            size_of_zero_fill: zfill,
+            callbacks,
+        });
+    }
+
+    let entry_rva = le32(file, opt + 16)? as u64;
     let (res, _) = dir(2)?;
     if m.fault.is_some() { return Err("uszkodzony plik PE".into()); }
     Ok(Image {
         arch,
         load_base: eff_base,
         import_base,
-        entry: eff_base + le32(file, opt + 16)? as u64,
+        entry: if entry_rva == 0 { 0 } else { eff_base + entry_rva },
         size: size as u64,
         imports,
         iat_slots,
         resources: if res == 0 { 0 } else { eff_base + res },
+        exports,
+        tls,
     })
 }
 

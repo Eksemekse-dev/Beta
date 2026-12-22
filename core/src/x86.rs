@@ -616,11 +616,65 @@ impl X86Cpu {
                     if i != RSP { self.r[i] = v; }
                 }
             }
-            // MOVSXD (64-bit)
+            // DAA / DAS / AAA / AAS (32-bit)
+            0x27 if !self.is_64 => {
+                let old_al = (self.r[RAX] & 0xff) as u8;
+                let old_cf = self.cf;
+                let mut al = old_al;
+                self.cf = false;
+                if (al & 0x0f) > 9 || self.af {
+                    let sum = al as u16 + 6;
+                    al = sum as u8;
+                    self.cf = old_cf || sum > 0xff;
+                    self.af = true;
+                } else { self.af = false; }
+                if old_al > 0x99 || old_cf {
+                    al = al.wrapping_add(0x60);
+                    self.cf = true;
+                }
+                self.set_reg(RAX, 8, al as u64, false);
+                self.set_szp(al as u64, 8);
+            }
+            0x2f if !self.is_64 => {
+                let old_al = (self.r[RAX] & 0xff) as u8;
+                let old_cf = self.cf;
+                let mut al = old_al;
+                self.cf = false;
+                if (al & 0x0f) > 9 || self.af {
+                    let sub = (al as i16) - 6;
+                    al = sub as u8;
+                    self.cf = old_cf || sub < 0;
+                    self.af = true;
+                } else { self.af = false; }
+                if old_al > 0x99 || old_cf {
+                    al = al.wrapping_sub(0x60);
+                    self.cf = true;
+                }
+                self.set_reg(RAX, 8, al as u64, false);
+                self.set_szp(al as u64, 8);
+            }
+            0x37 | 0x3f if !self.is_64 => {
+                let mut al = (self.r[RAX] & 0xff) as u8;
+                let mut ah = ((self.r[RAX] >> 8) & 0xff) as u8;
+                if (al & 0x0f) > 9 || self.af {
+                    if op == 0x37 { al = al.wrapping_add(6); ah = ah.wrapping_add(1); }
+                    else { al = al.wrapping_sub(6); ah = ah.wrapping_sub(1); }
+                    self.af = true; self.cf = true;
+                } else {
+                    self.af = false; self.cf = false;
+                }
+                al &= 0x0f;
+                self.r[RAX] = (self.r[RAX] & !0xffff) | ((ah as u64) << 8) | (al as u64);
+            }
+            // MOVSXD (64-bit) / ARPL (32-bit)
             0x63 if self.is_64 => {
                 let (reg, rm) = self.decode_rm(mem, p, 0);
                 let v = self.read_rm(mem, rm, 32, p.has_rex) as i32 as i64 as u64;
                 self.set_reg(reg, bits, v, p.has_rex);
+            }
+            0x63 => {
+                let _ = self.decode_rm(mem, p, 0);
+                self.zf = false;
             }
             // PUSH imm
             0x68 => {
@@ -725,6 +779,17 @@ impl X86Cpu {
                 let v = self.read_rm(mem, rm, bits, p.has_rex);
                 self.set_reg(reg, bits, v, p.has_rex);
             }
+            // MOV r/m16, Sreg / MOV Sreg, r/m16
+            0x8c => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let sel = match reg & 7 { 1 => 0x23, 4 => 0x3b, 5 => 0x53, _ => 0x2b };
+                let wb = if rm.is_reg { bits } else { 16 };
+                self.write_rm(mem, rm, wb, sel, p.has_rex);
+            }
+            0x8e => {
+                let (_, rm) = self.decode_rm(mem, p, 0);
+                let _ = self.read_rm(mem, rm, 16, p.has_rex);
+            }
             // LEA
             0x8d => {
                 let (reg, rm) = self.decode_rm(mem, p, 0);
@@ -768,6 +833,8 @@ impl X86Cpu {
                 let fill = if s < 0 { u64::MAX } else { 0 };
                 self.set_reg(RDX, bits, fill, false);
             }
+            // WAIT / FWAIT
+            0x9b => {}
             // PUSHF / POPF
             0x9c => { let f = self.flags(); self.push_val(mem, sbits, f); }
             0x9d => { let f = self.pop_val(mem, sbits); self.set_flags(f); }
@@ -836,7 +903,7 @@ impl X86Cpu {
                     }
                     left -= 1;
                     if p.rep != 0 {
-                        self.r[RCX] = left;
+                        self.r[RCX] = (self.r[RCX] & !amask) | (left & amask);
                         if matches!(op, 0xa6 | 0xa7 | 0xae | 0xaf) {
                             if p.rep == 0xf3 && !self.zf { break; }
                             if p.rep == 0xf2 && self.zf { break; }
@@ -945,7 +1012,38 @@ impl X86Cpu {
                 let r = self.shift(ext, a, self.r[RCX] as u8, bits);
                 self.write_rm(mem, rm, bits, r, p.has_rex);
             }
-            // x87 FPU (podstawowy podzbiór dla CRT MSVC/MinGW)
+            // AAM / AAD / SALC / XLAT
+            0xd4 => {
+                let base = self.fetch_u8(mem) as u16;
+                if base != 0 {
+                    let al = (self.r[RAX] & 0xff) as u16;
+                    let q = (al / base) as u8;
+                    let r = (al % base) as u8;
+                    self.r[RAX] = (self.r[RAX] & !0xffff) | ((q as u64) << 8) | (r as u64);
+                    self.set_szp(r as u64, 8);
+                }
+            }
+            0xd5 => {
+                let base = self.fetch_u8(mem) as u16;
+                let al = (self.r[RAX] & 0xff) as u16;
+                let ah = ((self.r[RAX] >> 8) & 0xff) as u16;
+                let r = ((al.wrapping_add(ah.wrapping_mul(base))) & 0xff) as u64;
+                self.r[RAX] = (self.r[RAX] & !0xffff) | r;
+                self.set_szp(r, 8);
+            }
+            0xd6 => {
+                let v = if self.cf { 0xff } else { 0 };
+                self.set_reg(RAX, 8, v, false);
+            }
+            0xd7 => {
+                let ab = self.addr_bits(p);
+                let bx = self.r[RBX] & width_mask(ab);
+                let al = self.r[RAX] & 0xff;
+                let addr = bx.wrapping_add(al).wrapping_add(self.seg_base(p.seg));
+                let v = mem.u8(addr) as u64;
+                self.set_reg(RAX, 8, v, false);
+            }
+            // x87 FPU
             0xd8..=0xdf => self.step_x87(mem, p, op)?,
             // LOOP / JRCXZ / JECXZ
             0xe0..=0xe3 => {
@@ -1246,19 +1344,171 @@ impl X86Cpu {
                     _ => a ^ b,
                 };
             }
-            // ADD/MUL/SUB/DIV/SQRT scalar (SS/SD)
-            0x51 | 0x58 | 0x59 | 0x5c | 0x5e => {
+            // ADD/MUL/SUB/DIV/SQRT/MIN/MAX scalar (SS/SD) and packed (PS/PD)
+            0x51 | 0x58 | 0x59 | 0x5c | 0x5d | 0x5e | 0x5f => {
                 let (reg, rm) = self.decode_rm(mem, p, 0);
+                let idx = reg & 15;
+                let src = self.read_xmm_rm(mem, rm);
+                let op_f64 = |a: f64, b: f64| match op2 {
+                    0x51 => b.sqrt(), 0x58 => a + b, 0x59 => a * b,
+                    0x5c => a - b, 0x5d => a.min(b), 0x5e => a / b, _ => a.max(b),
+                };
+                let op_f32 = |a: f32, b: f32| match op2 {
+                    0x51 => b.sqrt(), 0x58 => a + b, 0x59 => a * b,
+                    0x5c => a - b, 0x5d => a.min(b), 0x5e => a / b, _ => a.max(b),
+                };
                 if p.rep == 0xf2 {
-                    let a = f64::from_bits(self.xmm[reg & 15] as u64);
-                    let b = f64::from_bits(if rm.is_reg { self.xmm[rm.reg & 15] as u64 } else { mem.u64(rm.addr) });
-                    let r = match op2 { 0x51 => b.sqrt(), 0x58 => a + b, 0x59 => a * b, 0x5c => a - b, _ => a / b };
-                    self.xmm[reg & 15] = (self.xmm[reg & 15] & !0xffff_ffff_ffff_ffff) | (r.to_bits() as u128);
+                    let a = f64::from_bits(self.xmm[idx] as u64);
+                    let b = f64::from_bits(if rm.is_reg { src as u64 } else { mem.u64(rm.addr) });
+                    self.xmm[idx] = (self.xmm[idx] & !0xffff_ffff_ffff_ffff) | (op_f64(a, b).to_bits() as u128);
+                } else if p.rep == 0xf3 {
+                    let a = f32::from_bits(self.xmm[idx] as u32);
+                    let b = f32::from_bits(if rm.is_reg { src as u32 } else { mem.u32(rm.addr) });
+                    self.xmm[idx] = (self.xmm[idx] & !0xffff_ffff) | (op_f32(a, b).to_bits() as u128);
+                } else if p.op_size {
+                    let mut out = 0u128;
+                    for lane in 0..2 {
+                        let sh = lane * 64;
+                        let a = f64::from_bits((self.xmm[idx] >> sh) as u64);
+                        let b = f64::from_bits((src >> sh) as u64);
+                        out |= (op_f64(a, b).to_bits() as u128) << sh;
+                    }
+                    self.xmm[idx] = out;
                 } else {
-                    let a = f32::from_bits(self.xmm[reg & 15] as u32);
-                    let b = f32::from_bits(if rm.is_reg { self.xmm[rm.reg & 15] as u32 } else { mem.u32(rm.addr) });
-                    let r = match op2 { 0x51 => b.sqrt(), 0x58 => a + b, 0x59 => a * b, 0x5c => a - b, _ => a / b };
-                    self.xmm[reg & 15] = (self.xmm[reg & 15] & !0xffff_ffff) | (r.to_bits() as u128);
+                    let mut out = 0u128;
+                    for lane in 0..4 {
+                        let sh = lane * 32;
+                        let a = f32::from_bits((self.xmm[idx] >> sh) as u32);
+                        let b = f32::from_bits((src >> sh) as u32);
+                        out |= (op_f32(a, b).to_bits() as u128) << sh;
+                    }
+                    self.xmm[idx] = out;
+                }
+            }
+            // CVTDQ2PS / CVTPS2DQ / CVTTPS2DQ (0F 5B)
+            0x5b => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let src = self.read_xmm_rm(mem, rm);
+                let mut out = 0u128;
+                for lane in 0..4 {
+                    let sh = lane * 32;
+                    let v = (src >> sh) as u32;
+                    let res = if p.op_size {
+                        (f32::from_bits(v).round() as i32) as u32
+                    } else if p.rep == 0xf3 {
+                        (f32::from_bits(v).trunc() as i32) as u32
+                    } else {
+                        ((v as i32) as f32).to_bits()
+                    };
+                    out |= (res as u128) << sh;
+                }
+                self.xmm[reg & 15] = out;
+            }
+            // SSE4/SSSE3 0F 38 xx i 0F 3A xx
+            0x38 => {
+                let op3 = self.fetch_u8(mem);
+                match op3 {
+                    0x00 => { // PSHUFB
+                        let (reg, rm) = self.decode_rm(mem, p, 0);
+                        let src = self.xmm[reg & 15].to_le_bytes();
+                        let mask = self.read_xmm_rm(mem, rm).to_le_bytes();
+                        let mut out = [0u8; 16];
+                        for i in 0..16 {
+                            out[i] = if mask[i] & 0x80 != 0 { 0 } else { src[(mask[i] & 0x0f) as usize] };
+                        }
+                        self.xmm[reg & 15] = u128::from_le_bytes(out);
+                    }
+                    0x17 => { // PTEST
+                        let (reg, rm) = self.decode_rm(mem, p, 0);
+                        let a = self.xmm[reg & 15];
+                        let b = self.read_xmm_rm(mem, rm);
+                        self.zf = (a & b) == 0;
+                        self.cf = ((!a) & b) == 0;
+                        self.of = false; self.sf = false; self.pf = false; self.af = false;
+                    }
+                    0x29 => { // PCMPEQQ
+                        let (reg, rm) = self.decode_rm(mem, p, 0);
+                        let a = self.xmm[reg & 15];
+                        let b = self.read_xmm_rm(mem, rm);
+                        let mut out = 0u128;
+                        if (a as u64) == (b as u64) { out |= u64::MAX as u128; }
+                        if ((a >> 64) as u64) == ((b >> 64) as u64) { out |= (u64::MAX as u128) << 64; }
+                        self.xmm[reg & 15] = out;
+                    }
+                    0x40 => { // PMULLD
+                        let (reg, rm) = self.decode_rm(mem, p, 0);
+                        let a = self.xmm[reg & 15];
+                        let b = self.read_xmm_rm(mem, rm);
+                        let mut out = 0u128;
+                        for lane in 0..4 {
+                            let sh = lane * 32;
+                            let x = (a >> sh) as u32 as i32;
+                            let y = (b >> sh) as u32 as i32;
+                            out |= ((x.wrapping_mul(y) as u32) as u128) << sh;
+                        }
+                        self.xmm[reg & 15] = out;
+                    }
+                    _ => return Err(format!("nieobsługiwany opkod x86 0F 38 {op3:#04x} pod {start_ip:#x}")),
+                }
+            }
+            0x3a => {
+                let op3 = self.fetch_u8(mem);
+                let (reg, rm) = self.decode_rm(mem, p, 1);
+                let imm = self.fetch_u8(mem);
+                match op3 {
+                    0x0a => { // ROUNDSS
+                        let f = f32::from_bits(if rm.is_reg { self.xmm[rm.reg & 15] as u32 } else { mem.u32(rm.addr) });
+                        let r = match imm & 3 { 1 => f.floor(), 2 => f.ceil(), 3 => f.trunc(), _ => f.round_ties_even() };
+                        self.xmm[reg & 15] = (self.xmm[reg & 15] & !0xffff_ffff) | (r.to_bits() as u128);
+                    }
+                    0x0b => { // ROUNDSD
+                        let f = f64::from_bits(if rm.is_reg { self.xmm[rm.reg & 15] as u64 } else { mem.u64(rm.addr) });
+                        let r = match imm & 3 { 1 => f.floor(), 2 => f.ceil(), 3 => f.trunc(), _ => f.round_ties_even() };
+                        self.xmm[reg & 15] = (self.xmm[reg & 15] & !0xffff_ffff_ffff_ffff) | (r.to_bits() as u128);
+                    }
+                    0x0f => { // PALIGNR
+                        let dst = self.xmm[reg & 15].to_le_bytes();
+                        let src = self.read_xmm_rm(mem, rm).to_le_bytes();
+                        let mut cat = [0u8; 32];
+                        cat[..16].copy_from_slice(&src);
+                        cat[16..].copy_from_slice(&dst);
+                        let mut out = [0u8; 16];
+                        let sh = imm as usize;
+                        for i in 0..16 {
+                            out[i] = *cat.get(sh + i).unwrap_or(&0);
+                        }
+                        self.xmm[reg & 15] = u128::from_le_bytes(out);
+                    }
+                    0x14 => { // PEXTRB
+                        let b = ((self.xmm[reg & 15] >> (8 * (imm & 15) as u32)) & 0xff) as u64;
+                        self.write_rm(mem, rm, if rm.is_reg { bits } else { 8 }, b, p.has_rex);
+                    }
+                    0x16 => { // PEXTRD / PEXTRQ
+                        if bits == 64 {
+                            let v = (self.xmm[reg & 15] >> (64 * (imm & 1) as u32)) as u64;
+                            self.write_rm(mem, rm, 64, v, p.has_rex);
+                        } else {
+                            let v = ((self.xmm[reg & 15] >> (32 * (imm & 3) as u32)) & 0xffff_ffff) as u64;
+                            self.write_rm(mem, rm, 32, v, p.has_rex);
+                        }
+                    }
+                    0x20 => { // PINSRB
+                        let v = (if rm.is_reg { self.get_reg(rm.reg, 32, p.has_rex) } else { mem.u8(rm.addr) as u64 }) & 0xff;
+                        let sh = 8 * (imm & 15) as u32;
+                        self.xmm[reg & 15] = (self.xmm[reg & 15] & !(0xffu128 << sh)) | ((v as u128) << sh);
+                    }
+                    0x22 => { // PINSRD / PINSRQ
+                        if bits == 64 {
+                            let v = self.read_rm(mem, rm, 64, p.has_rex);
+                            let sh = 64 * (imm & 1) as u32;
+                            self.xmm[reg & 15] = (self.xmm[reg & 15] & !(0xffff_ffff_ffff_ffffu128 << sh)) | ((v as u128) << sh);
+                        } else {
+                            let v = self.read_rm(mem, rm, 32, p.has_rex);
+                            let sh = 32 * (imm & 3) as u32;
+                            self.xmm[reg & 15] = (self.xmm[reg & 15] & !(0xffff_ffffu128 << sh)) | ((v as u128) << sh);
+                        }
+                    }
+                    _ => return Err(format!("nieobsługiwany opkod x86 0F 3A {op3:#04x} pod {start_ip:#x}")),
                 }
             }
             // CVTSS2SD / CVTSD2SS
@@ -1289,7 +1539,82 @@ impl X86Cpu {
                     self.write_rm(mem, rm, wb, v, p.has_rex);
                 }
             }
-            // PSHUFD
+            // PUNPCKL* / PUNPCKH* / PACK* / PCMPGT*
+            0x60..=0x69 => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let a = self.xmm[reg & 15];
+                let b = self.read_xmm_rm(mem, rm);
+                let ab = a.to_le_bytes();
+                let bb = b.to_le_bytes();
+                let mut out = [0u8; 16];
+                match op2 {
+                    0x60 => for i in 0..8 { out[2*i] = ab[i]; out[2*i+1] = bb[i]; }, // PUNPCKLBW
+                    0x61 => for i in 0..4 { out[4*i..4*i+2].copy_from_slice(&ab[2*i..2*i+2]); out[4*i+2..4*i+4].copy_from_slice(&bb[2*i..2*i+2]); }, // PUNPCKLWD
+                    0x62 => for i in 0..2 { out[8*i..8*i+4].copy_from_slice(&ab[4*i..4*i+4]); out[8*i+4..8*i+8].copy_from_slice(&bb[4*i..4*i+4]); }, // PUNPCKLDQ
+                    0x63 => { // PACKSSWB
+                        for i in 0..8 {
+                            let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).clamp(-128, 127) as i8 as u8;
+                            let y = i16::from_le_bytes([bb[2*i], bb[2*i+1]]).clamp(-128, 127) as i8 as u8;
+                            out[i] = x; out[8 + i] = y;
+                        }
+                    }
+                    0x64 => for i in 0..16 { if (ab[i] as i8) > (bb[i] as i8) { out[i] = 0xff; } }, // PCMPGTB
+                    0x65 => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]);
+                        let y = i16::from_le_bytes([bb[2*i], bb[2*i+1]]);
+                        if x > y { out[2*i] = 0xff; out[2*i+1] = 0xff; }
+                    },
+                    0x66 => for i in 0..4 {
+                        let x = i32::from_le_bytes([ab[4*i], ab[4*i+1], ab[4*i+2], ab[4*i+3]]);
+                        let y = i32::from_le_bytes([bb[4*i], bb[4*i+1], bb[4*i+2], bb[4*i+3]]);
+                        if x > y { out[4*i..4*i+4].fill(0xff); }
+                    },
+                    0x67 => { // PACKUSWB
+                        for i in 0..8 {
+                            let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).clamp(0, 255) as u8;
+                            let y = i16::from_le_bytes([bb[2*i], bb[2*i+1]]).clamp(0, 255) as u8;
+                            out[i] = x; out[8 + i] = y;
+                        }
+                    }
+                    0x68 => for i in 0..8 { out[2*i] = ab[8 + i]; out[2*i+1] = bb[8 + i]; }, // PUNPCKHBW
+                    _ => for i in 0..4 { out[4*i..4*i+2].copy_from_slice(&ab[8+2*i..8+2*i+2]); out[4*i+2..4*i+4].copy_from_slice(&bb[8+2*i..8+2*i+2]); }, // PUNPCKHWD
+                }
+                self.xmm[reg & 15] = u128::from_le_bytes(out);
+            }
+            0x6a => { // PUNPCKHDQ
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let ab = self.xmm[reg & 15].to_le_bytes();
+                let bb = self.read_xmm_rm(mem, rm).to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..2 { out[8*i..8*i+4].copy_from_slice(&ab[8+4*i..8+4*i+4]); out[8*i+4..8*i+8].copy_from_slice(&bb[8+4*i..8+4*i+4]); }
+                self.xmm[reg & 15] = u128::from_le_bytes(out);
+            }
+            0x6b => { // PACKSSDW
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let ab = self.xmm[reg & 15].to_le_bytes();
+                let bb = self.read_xmm_rm(mem, rm).to_le_bytes();
+                let mut out = [0u8; 16];
+                for i in 0..4 {
+                    let x = i32::from_le_bytes([ab[4*i], ab[4*i+1], ab[4*i+2], ab[4*i+3]]).clamp(-32768, 32767) as i16;
+                    let y = i32::from_le_bytes([bb[4*i], bb[4*i+1], bb[4*i+2], bb[4*i+3]]).clamp(-32768, 32767) as i16;
+                    out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    out[8+2*i..8+2*i+2].copy_from_slice(&y.to_le_bytes());
+                }
+                self.xmm[reg & 15] = u128::from_le_bytes(out);
+            }
+            0x6c => { // PUNPCKLQDQ
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let lo = self.xmm[reg & 15] as u64;
+                let hi = self.read_xmm_rm(mem, rm) as u64;
+                self.xmm[reg & 15] = (lo as u128) | ((hi as u128) << 64);
+            }
+            0x6d => { // PUNPCKHQDQ
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let lo = (self.xmm[reg & 15] >> 64) as u64;
+                let hi = (self.read_xmm_rm(mem, rm) >> 64) as u64;
+                self.xmm[reg & 15] = (lo as u128) | ((hi as u128) << 64);
+            }
+            // PSHUFD / PSHUFHW / PSHUFLW
             0x70 => {
                 let (reg, rm) = self.decode_rm(mem, p, 1);
                 let imm = self.fetch_u8(mem);
@@ -1300,14 +1625,72 @@ impl X86Cpu {
                     | (d(((imm >> 4) & 3) as u32) << 64)
                     | (d(((imm >> 6) & 3) as u32) << 96);
             }
-            // PCMPEQB / PCMPEQD
-            0x74 | 0x76 => {
+            // PSRLW/PSRAW/PSLLW (0F 71), PSRLD/PSRAD/PSLLD (0F 72), PSRLQ/PSRLDQ/PSLLQ/PSLLDQ (0F 73)
+            0x71 | 0x72 | 0x73 => {
+                let (ext, rm) = self.decode_rm(mem, p, 1);
+                let cnt = self.fetch_u8(mem) as u32;
+                if rm.is_reg {
+                    let idx = rm.reg & 15;
+                    let v = self.xmm[idx];
+                    self.xmm[idx] = match (op2, ext & 7) {
+                        (0x71, 2) => { // PSRLW
+                            let mut out = 0u128;
+                            for i in 0..8 { let w = ((v >> (16*i)) as u16).checked_shr(cnt).unwrap_or(0); out |= (w as u128) << (16*i); }
+                            out
+                        }
+                        (0x71, 4) => { // PSRAW
+                            let mut out = 0u128;
+                            for i in 0..8 { let w = (((v >> (16*i)) as u16 as i16) >> cnt.min(15)) as u16; out |= (w as u128) << (16*i); }
+                            out
+                        }
+                        (0x71, 6) => { // PSLLW
+                            let mut out = 0u128;
+                            for i in 0..8 { let w = ((v >> (16*i)) as u16).checked_shl(cnt).unwrap_or(0); out |= (w as u128) << (16*i); }
+                            out
+                        }
+                        (0x72, 2) => { // PSRLD
+                            let mut out = 0u128;
+                            for i in 0..4 { let d = ((v >> (32*i)) as u32).checked_shr(cnt).unwrap_or(0); out |= (d as u128) << (32*i); }
+                            out
+                        }
+                        (0x72, 4) => { // PSRAD
+                            let mut out = 0u128;
+                            for i in 0..4 { let d = (((v >> (32*i)) as u32 as i32) >> cnt.min(31)) as u32; out |= (d as u128) << (32*i); }
+                            out
+                        }
+                        (0x72, 6) => { // PSLLD
+                            let mut out = 0u128;
+                            for i in 0..4 { let d = ((v >> (32*i)) as u32).checked_shl(cnt).unwrap_or(0); out |= (d as u128) << (32*i); }
+                            out
+                        }
+                        (0x73, 2) => { // PSRLQ
+                            let lo = (v as u64).checked_shr(cnt).unwrap_or(0);
+                            let hi = ((v >> 64) as u64).checked_shr(cnt).unwrap_or(0);
+                            (lo as u128) | ((hi as u128) << 64)
+                        }
+                        (0x73, 3) => if cnt >= 16 { 0 } else { v >> (cnt * 8) }, // PSRLDQ
+                        (0x73, 6) => { // PSLLQ
+                            let lo = (v as u64).checked_shl(cnt).unwrap_or(0);
+                            let hi = ((v >> 64) as u64).checked_shl(cnt).unwrap_or(0);
+                            (lo as u128) | ((hi as u128) << 64)
+                        }
+                        (0x73, 7) => if cnt >= 16 { 0 } else { v << (cnt * 8) }, // PSLLDQ
+                        _ => v,
+                    };
+                }
+            }
+            // PCMPEQB / PCMPEQW / PCMPEQD
+            0x74 | 0x75 | 0x76 => {
                 let (reg, rm) = self.decode_rm(mem, p, 0);
                 let a = self.xmm[reg & 15].to_le_bytes();
                 let b = self.read_xmm_rm(mem, rm).to_le_bytes();
                 let mut out = [0u8; 16];
                 if op2 == 0x74 {
                     for i in 0..16 { if a[i] == b[i] { out[i] = 0xff; } }
+                } else if op2 == 0x75 {
+                    for i in 0..8 {
+                        if a[2*i..2*i+2] == b[2*i..2*i+2] { out[2*i] = 0xff; out[2*i+1] = 0xff; }
+                    }
                 } else {
                     for i in 0..4 {
                         if a[4*i..4*i+4] == b[4*i..4*i+4] { out[4*i..4*i+4].fill(0xff); }
@@ -1347,6 +1730,23 @@ impl X86Cpu {
                     _ => {
                         self.r[RAX] = 0; self.r[RBX] = 0; self.r[RCX] = 0; self.r[RDX] = 0;
                     }
+                }
+            }
+            // PUSH/POP FS & GS (0F A0 / A1 / A8 / A9)
+            0xa0 | 0xa8 => {
+                let sbits = self.stack_bits();
+                let sel = if op2 == 0xa0 { 0x3b } else { 0x53 };
+                self.push_val(mem, sbits, sel);
+            }
+            0xa1 | 0xa9 => {
+                let sbits = self.stack_bits();
+                let _ = self.pop_val(mem, sbits);
+            }
+            // STMXCSR / LDMXCSR / LFENCE / MFENCE / SFENCE / CLFLUSH
+            0xae => {
+                let (ext, rm) = self.decode_rm(mem, p, 0);
+                if !rm.is_reg {
+                    if (ext & 7) == 3 { mem.w32(rm.addr, 0x1f80); }
                 }
             }
             // BT / BTS / BTR / BTC
@@ -1491,6 +1891,192 @@ impl X86Cpu {
                     self.r[reg] = (self.r[reg] as u32).swap_bytes() as u64;
                 }
             }
+            // PINSRW / PEXTRW / SHUFPS / SHUFPD
+            0xc4 => {
+                let (reg, rm) = self.decode_rm(mem, p, 1);
+                let imm = (self.fetch_u8(mem) & 7) as u32;
+                let v = if rm.is_reg { self.get_reg(rm.reg, 16, p.has_rex) } else { mem.u16(rm.addr) as u64 };
+                let sh = 16 * imm;
+                self.xmm[reg & 15] = (self.xmm[reg & 15] & !(0xffffu128 << sh)) | ((v as u128) << sh);
+            }
+            0xc5 => {
+                let (reg, rm) = self.decode_rm(mem, p, 1);
+                let imm = (self.fetch_u8(mem) & 7) as u32;
+                let v = ((self.xmm[rm.reg & 15] >> (16 * imm)) & 0xffff) as u64;
+                self.set_reg(reg, bits, v, p.has_rex);
+            }
+            0xc6 => {
+                let (reg, rm) = self.decode_rm(mem, p, 1);
+                let imm = self.fetch_u8(mem);
+                let a = self.xmm[reg & 15];
+                let b = self.read_xmm_rm(mem, rm);
+                if p.op_size {
+                    let lo = if imm & 1 == 0 { a as u64 } else { (a >> 64) as u64 };
+                    let hi = if imm & 2 == 0 { b as u64 } else { (b >> 64) as u64 };
+                    self.xmm[reg & 15] = (lo as u128) | ((hi as u128) << 64);
+                } else {
+                    let lane = |x: u128, i: u8| ((x >> (32 * (i & 3) as u32)) as u32) as u128;
+                    self.xmm[reg & 15] = lane(a, imm)
+                        | (lane(a, imm >> 2) << 32)
+                        | (lane(b, imm >> 4) << 64)
+                        | (lane(b, imm >> 6) << 96);
+                }
+            }
+            // CMPSS / CMPSD / CMPPS / CMPPD (0F C2)
+            0xc2 => {
+                let (reg, rm) = self.decode_rm(mem, p, 1);
+                let imm = self.fetch_u8(mem) & 7;
+                let idx = reg & 15;
+                let src = self.read_xmm_rm(mem, rm);
+                let cmp32 = |a: f32, b: f32| -> u32 {
+                    let ok = match imm {
+                        0 => a == b, 1 => a < b, 2 => a <= b, 3 => a.is_nan() || b.is_nan(),
+                        4 => !(a == b), 5 => !(a < b), 6 => !(a <= b), _ => !(a.is_nan() || b.is_nan()),
+                    };
+                    if ok { u32::MAX } else { 0 }
+                };
+                let cmp64 = |a: f64, b: f64| -> u64 {
+                    let ok = match imm {
+                        0 => a == b, 1 => a < b, 2 => a <= b, 3 => a.is_nan() || b.is_nan(),
+                        4 => !(a == b), 5 => !(a < b), 6 => !(a <= b), _ => !(a.is_nan() || b.is_nan()),
+                    };
+                    if ok { u64::MAX } else { 0 }
+                };
+                if p.rep == 0xf3 {
+                    let m = cmp32(f32::from_bits(self.xmm[idx] as u32), f32::from_bits(src as u32));
+                    self.xmm[idx] = (self.xmm[idx] & !0xffff_ffff) | m as u128;
+                } else if p.rep == 0xf2 {
+                    let m = cmp64(f64::from_bits(self.xmm[idx] as u64), f64::from_bits(src as u64));
+                    self.xmm[idx] = (self.xmm[idx] & !0xffff_ffff_ffff_ffff) | m as u128;
+                } else if p.op_size {
+                    let m0 = cmp64(f64::from_bits(self.xmm[idx] as u64), f64::from_bits(src as u64));
+                    let m1 = cmp64(f64::from_bits((self.xmm[idx] >> 64) as u64), f64::from_bits((src >> 64) as u64));
+                    self.xmm[idx] = (m0 as u128) | ((m1 as u128) << 64);
+                } else {
+                    let mut out = 0u128;
+                    for i in 0..4 {
+                        let m = cmp32(f32::from_bits((self.xmm[idx] >> (32*i)) as u32), f32::from_bits((src >> (32*i)) as u32));
+                        out |= (m as u128) << (32*i);
+                    }
+                    self.xmm[idx] = out;
+                }
+            }
+            // PADDQ / MOVQ (0F D4 / D6)
+            0xd4 => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let a = self.xmm[reg & 15];
+                let b = self.read_xmm_rm(mem, rm);
+                let lo = (a as u64).wrapping_add(b as u64);
+                let hi = ((a >> 64) as u64).wrapping_add((b >> 64) as u64);
+                self.xmm[reg & 15] = (lo as u128) | ((hi as u128) << 64);
+            }
+            0xd6 => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let v = self.xmm[reg & 15] as u64;
+                if rm.is_reg { self.xmm[rm.reg & 15] = v as u128; }
+                else { mem.w64(rm.addr, v); }
+            }
+            // PAND / PANDN / POR / PXOR / PADD* / PSUB* / PMUL* / PMIN* / PMAX*
+            0xdb | 0xdf | 0xeb | 0xef => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let a = self.xmm[reg & 15];
+                let b = self.read_xmm_rm(mem, rm);
+                self.xmm[reg & 15] = match op2 {
+                    0xdb => a & b,
+                    0xdf => (!a) & b,
+                    0xeb => a | b,
+                    _ => a ^ b,
+                };
+            }
+            0xd5 | 0xd8 | 0xd9 | 0xda | 0xdc | 0xdd | 0xde | 0xe0 | 0xe3 | 0xe4 | 0xe5 | 0xe8 | 0xe9 | 0xea | 0xec | 0xed | 0xee
+            | 0xf4 | 0xf5 | 0xf8 | 0xf9 | 0xfa | 0xfb | 0xfc | 0xfd | 0xfe => {
+                let (reg, rm) = self.decode_rm(mem, p, 0);
+                let ab = self.xmm[reg & 15].to_le_bytes();
+                let bb = self.read_xmm_rm(mem, rm).to_le_bytes();
+                let mut out = [0u8; 16];
+                match op2 {
+                    0xd8 => for i in 0..16 { out[i] = ab[i].saturating_sub(bb[i]); }, // PSUBUSB
+                    0xd9 => for i in 0..8 {
+                        let x = u16::from_le_bytes([ab[2*i], ab[2*i+1]]).saturating_sub(u16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xda => for i in 0..16 { out[i] = ab[i].min(bb[i]); }, // PMINUB
+                    0xdc => for i in 0..16 { out[i] = ab[i].saturating_add(bb[i]); }, // PADDUSB
+                    0xdd => for i in 0..8 {
+                        let x = u16::from_le_bytes([ab[2*i], ab[2*i+1]]).saturating_add(u16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xde => for i in 0..16 { out[i] = ab[i].max(bb[i]); }, // PMAXUB
+                    0xe0 => for i in 0..16 { out[i] = (((ab[i] as u16) + (bb[i] as u16) + 1) >> 1) as u8; }, // PAVGB
+                    0xe3 => for i in 0..8 {
+                        let x = (((u16::from_le_bytes([ab[2*i], ab[2*i+1]]) as u32) + (u16::from_le_bytes([bb[2*i], bb[2*i+1]]) as u32) + 1) >> 1) as u16;
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xe4 | 0xe5 | 0xd5 => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]) as i32;
+                        let y = i16::from_le_bytes([bb[2*i], bb[2*i+1]]) as i32;
+                        let r = match op2 {
+                            0xe4 => (((x as u16 as u32) * (y as u16 as u32)) >> 16) as u16,
+                            0xe5 => ((x * y) >> 16) as i16 as u16,
+                            _ => (x.wrapping_mul(y)) as u16,
+                        };
+                        out[2*i..2*i+2].copy_from_slice(&r.to_le_bytes());
+                    },
+                    0xe8 => for i in 0..16 { out[i] = (ab[i] as i8).saturating_sub(bb[i] as i8) as u8; }, // PSUBSB
+                    0xe9 => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).saturating_sub(i16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xea => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).min(i16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xec => for i in 0..16 { out[i] = (ab[i] as i8).saturating_add(bb[i] as i8) as u8; }, // PADDSB
+                    0xed => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).saturating_add(i16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xee => for i in 0..8 {
+                        let x = i16::from_le_bytes([ab[2*i], ab[2*i+1]]).max(i16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xf4 => for i in 0..2 { // PMULUDQ
+                        let x = u32::from_le_bytes([ab[8*i], ab[8*i+1], ab[8*i+2], ab[8*i+3]]) as u64;
+                        let y = u32::from_le_bytes([bb[8*i], bb[8*i+1], bb[8*i+2], bb[8*i+3]]) as u64;
+                        out[8*i..8*i+8].copy_from_slice(&(x * y).to_le_bytes());
+                    },
+                    0xf5 => for i in 0..4 { // PMADDWD
+                        let x0 = i16::from_le_bytes([ab[4*i], ab[4*i+1]]) as i32;
+                        let y0 = i16::from_le_bytes([bb[4*i], bb[4*i+1]]) as i32;
+                        let x1 = i16::from_le_bytes([ab[4*i+2], ab[4*i+3]]) as i32;
+                        let y1 = i16::from_le_bytes([bb[4*i+2], bb[4*i+3]]) as i32;
+                        out[4*i..4*i+4].copy_from_slice(&x0.wrapping_mul(y0).wrapping_add(x1.wrapping_mul(y1)).to_le_bytes());
+                    },
+                    0xf8 => for i in 0..16 { out[i] = ab[i].wrapping_sub(bb[i]); }, // PSUBB
+                    0xf9 => for i in 0..8 {
+                        let x = u16::from_le_bytes([ab[2*i], ab[2*i+1]]).wrapping_sub(u16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xfa => for i in 0..4 {
+                        let x = u32::from_le_bytes([ab[4*i], ab[4*i+1], ab[4*i+2], ab[4*i+3]]).wrapping_sub(u32::from_le_bytes([bb[4*i], bb[4*i+1], bb[4*i+2], bb[4*i+3]]));
+                        out[4*i..4*i+4].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xfb => for i in 0..2 {
+                        let x = u64::from_le_bytes(ab[8*i..8*i+8].try_into().unwrap()).wrapping_sub(u64::from_le_bytes(bb[8*i..8*i+8].try_into().unwrap()));
+                        out[8*i..8*i+8].copy_from_slice(&x.to_le_bytes());
+                    },
+                    0xfc => for i in 0..16 { out[i] = ab[i].wrapping_add(bb[i]); }, // PADDB
+                    0xfd => for i in 0..8 {
+                        let x = u16::from_le_bytes([ab[2*i], ab[2*i+1]]).wrapping_add(u16::from_le_bytes([bb[2*i], bb[2*i+1]]));
+                        out[2*i..2*i+2].copy_from_slice(&x.to_le_bytes());
+                    },
+                    _ => for i in 0..4 { // PADDD
+                        let x = u32::from_le_bytes([ab[4*i], ab[4*i+1], ab[4*i+2], ab[4*i+3]]).wrapping_add(u32::from_le_bytes([bb[4*i], bb[4*i+1], bb[4*i+2], bb[4*i+3]]));
+                        out[4*i..4*i+4].copy_from_slice(&x.to_le_bytes());
+                    },
+                }
+                self.xmm[reg & 15] = u128::from_le_bytes(out);
+            }
             // PMOVMSKB
             0xd7 => {
                 let (reg, rm) = self.decode_rm(mem, p, 0);
@@ -1545,6 +2131,58 @@ impl X86Cpu {
         Ok(())
     }
 
+    fn fpu_cmp(&mut self, a: f64, b: f64) {
+        self.fpu_sw &= !0x4500; // C3, C2, C0
+        match a.partial_cmp(&b) {
+            Some(std::cmp::Ordering::Greater) => {}
+            Some(std::cmp::Ordering::Less) => { self.fpu_sw |= 0x0100; } // C0
+            Some(std::cmp::Ordering::Equal) => { self.fpu_sw |= 0x4000; } // C3
+            None => { self.fpu_sw |= 0x4500; } // C3|C2|C0
+        }
+    }
+
+    fn fpu_cmp_eflags(&mut self, a: f64, b: f64) {
+        self.of = false; self.sf = false; self.af = false;
+        match a.partial_cmp(&b) {
+            Some(std::cmp::Ordering::Greater) => { self.zf = false; self.pf = false; self.cf = false; }
+            Some(std::cmp::Ordering::Less) => { self.zf = false; self.pf = false; self.cf = true; }
+            Some(std::cmp::Ordering::Equal) => { self.zf = true; self.pf = false; self.cf = false; }
+            None => { self.zf = true; self.pf = true; self.cf = true; }
+        }
+    }
+
+    fn read_f80(mem: &mut Mem, addr: u64) -> f64 {
+        let mant = mem.u64(addr);
+        let sign_exp = mem.u16(addr + 8);
+        let sign = if sign_exp & 0x8000 != 0 { -1.0f64 } else { 1.0f64 };
+        let exp = (sign_exp & 0x7fff) as i32;
+        if exp == 0 && mant == 0 { return sign * 0.0; }
+        if exp == 0x7fff { return if (mant & 0x7fff_ffff_ffff_ffff) != 0 { f64::NAN } else { sign * f64::INFINITY }; }
+        let val = (mant as f64) * 2.0f64.powi(exp - 16383 - 63);
+        sign * val
+    }
+
+    fn write_f80(mem: &mut Mem, addr: u64, v: f64) {
+        if v == 0.0 {
+            mem.w64(addr, 0);
+            mem.w16(addr + 8, if v.is_sign_negative() { 0x8000 } else { 0 });
+            return;
+        }
+        let bits = v.to_bits();
+        let sign = ((bits >> 63) as u16) << 15;
+        let exp64 = ((bits >> 52) & 0x7ff) as i32;
+        let frac64 = bits & 0x000f_ffff_ffff_ffff;
+        if exp64 == 0x7ff {
+            mem.w64(addr, if frac64 != 0 { 0xc000_0000_0000_0000 } else { 0x8000_0000_0000_0000 });
+            mem.w16(addr + 8, sign | 0x7fff);
+            return;
+        }
+        let exp80 = (exp64 - 1023 + 16383) as u16;
+        let mant = 0x8000_0000_0000_0000 | (frac64 << 11);
+        mem.w64(addr, mant);
+        mem.w16(addr + 8, sign | exp80);
+    }
+
     fn step_x87(&mut self, mem: &mut Mem, p: Prefixes, op: u8) -> Result<(), String> {
         let peek = mem.u8(self.rip);
         if peek >= 0xc0 {
@@ -1552,51 +2190,178 @@ impl X86Cpu {
             let st_i = (self.fpu_top + (peek & 7) as usize) & 7;
             let top = self.fpu_top & 7;
             match (op, peek) {
-                (0xd9, 0xe8) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = 1.0; } // FLD1
-                (0xd9, 0xee) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = 0.0; } // FLDZ
-                (0xd9, 0xe0) => self.fpu[top] = -self.fpu[top],                                                   // FCHS
-                (0xd9, 0xe1) => self.fpu[top] = self.fpu[top].abs(),                                              // FABS
-                (0xd9, 0xfa) => self.fpu[top] = self.fpu[top].sqrt(),                                             // FSQRT
-                (0xd9, 0xc8..=0xcf) => self.fpu.swap(top, st_i),                                                  // FXCH
-                (0xdb, 0xe3) => { self.fpu_top = 0; self.fpu_cw = 0x027f; self.fpu_sw = 0; }                      // FNINIT
-                (0xdf, 0xe0) => self.set_reg(RAX, 16, self.fpu_sw as u64, false),                                 // FNSTSW AX
-                (0xdd, 0xd0..=0xdf) => { self.fpu[st_i] = self.fpu[top]; if peek >= 0xd8 { self.fpu_top = (self.fpu_top + 1) & 7; } } // FST/FSTP
-                (0xd8, 0xc0..=0xc7) | (0xdc, 0xc0..=0xc7) | (0xde, 0xc0..=0xc7) => {
-                    self.fpu[if op == 0xd8 { top } else { st_i }] += self.fpu[if op == 0xd8 { st_i } else { top }];
-                    if op == 0xde { self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xd8, 0xc0..=0xc7) => self.fpu[top] += self.fpu[st_i],
+                (0xd8, 0xc8..=0xcf) => self.fpu[top] *= self.fpu[st_i],
+                (0xd8, 0xd0..=0xd7) => { let a = self.fpu[top]; let b = self.fpu[st_i]; self.fpu_cmp(a, b); }
+                (0xd8, 0xd8..=0xdf) => { let a = self.fpu[top]; let b = self.fpu[st_i]; self.fpu_cmp(a, b); self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xd8, 0xe0..=0xe7) => self.fpu[top] -= self.fpu[st_i],
+                (0xd8, 0xe8..=0xef) => self.fpu[top] = self.fpu[st_i] - self.fpu[top],
+                (0xd8, 0xf0..=0xf7) => self.fpu[top] /= self.fpu[st_i],
+                (0xd8, 0xf8..=0xff) => self.fpu[top] = self.fpu[st_i] / self.fpu[top],
+
+                (0xd9, 0xc0..=0xc7) => { let v = self.fpu[st_i]; self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = v; }
+                (0xd9, 0xc8..=0xcf) => self.fpu.swap(top, st_i),
+                (0xd9, 0xe0) => self.fpu[top] = -self.fpu[top],
+                (0xd9, 0xe1) => self.fpu[top] = self.fpu[top].abs(),
+                (0xd9, 0xe4) => { let a = self.fpu[top]; self.fpu_cmp(a, 0.0); } // FTST
+                (0xd9, 0xe8) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = 1.0; }
+                (0xd9, 0xe9) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = std::f64::consts::LOG2_10; }
+                (0xd9, 0xea) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = std::f64::consts::LOG2_E; }
+                (0xd9, 0xeb) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = std::f64::consts::PI; }
+                (0xd9, 0xec) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = std::f64::consts::LOG10_2; }
+                (0xd9, 0xed) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = std::f64::consts::LN_2; }
+                (0xd9, 0xee) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = 0.0; }
+                (0xd9, 0xf0) => self.fpu[top] = self.fpu[top].exp2() - 1.0, // F2XM1
+                (0xd9, 0xf1) => { // FYL2X
+                    let st1 = (self.fpu_top + 1) & 7;
+                    self.fpu[st1] *= self.fpu[top].log2();
+                    self.fpu_top = st1;
                 }
-                (0xd8, 0xe0..=0xe7) | (0xdc, 0xe8..=0xef) | (0xde, 0xe8..=0xef) => {
-                    self.fpu[if op == 0xd8 { top } else { st_i }] -= self.fpu[if op == 0xd8 { st_i } else { top }];
-                    if op == 0xde { self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xd9, 0xf2) => { // FPTAN
+                    self.fpu[top] = self.fpu[top].tan();
+                    self.fpu_top = self.fpu_top.wrapping_sub(1) & 7;
+                    self.fpu[self.fpu_top] = 1.0;
                 }
-                (0xd8, 0xc8..=0xcf) | (0xdc, 0xc8..=0xcf) | (0xde, 0xc8..=0xcf) => {
-                    self.fpu[if op == 0xd8 { top } else { st_i }] *= self.fpu[if op == 0xd8 { st_i } else { top }];
-                    if op == 0xde { self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xd9, 0xf3) => { // FPATAN
+                    let st1 = (self.fpu_top + 1) & 7;
+                    self.fpu[st1] = self.fpu[st1].atan2(self.fpu[top]);
+                    self.fpu_top = st1;
                 }
-                (0xd8, 0xf0..=0xf7) | (0xdc, 0xf8..=0xff) | (0xde, 0xf8..=0xff) => {
-                    self.fpu[if op == 0xd8 { top } else { st_i }] /= self.fpu[if op == 0xd8 { st_i } else { top }];
-                    if op == 0xde { self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xd9, 0xf8) => { let st1 = (self.fpu_top + 1) & 7; self.fpu[top] %= self.fpu[st1]; } // FPREM
+                (0xd9, 0xfa) => self.fpu[top] = self.fpu[top].sqrt(),
+                (0xd9, 0xfb) => { // FSINCOS
+                    let x = self.fpu[top];
+                    self.fpu[top] = x.sin();
+                    self.fpu_top = self.fpu_top.wrapping_sub(1) & 7;
+                    self.fpu[self.fpu_top] = x.cos();
                 }
-                _ => {} // ignoruj mniej ważne instrukcje sterujące x87
+                (0xd9, 0xfc) => self.fpu[top] = self.fpu[top].round_ties_even(), // FRNDINT
+                (0xd9, 0xfd) => { let st1 = (self.fpu_top + 1) & 7; self.fpu[top] *= 2.0f64.powi(self.fpu[st1].trunc() as i32); } // FSCALE
+                (0xd9, 0xfe) => self.fpu[top] = self.fpu[top].sin(),
+                (0xd9, 0xff) => self.fpu[top] = self.fpu[top].cos(),
+
+                (0xda, 0xc0..=0xc7) => if self.cf { self.fpu[top] = self.fpu[st_i]; }
+                (0xda, 0xc8..=0xcf) => if self.zf { self.fpu[top] = self.fpu[st_i]; }
+                (0xda, 0xd0..=0xd7) => if self.cf || self.zf { self.fpu[top] = self.fpu[st_i]; }
+                (0xda, 0xd8..=0xdf) => if self.pf { self.fpu[top] = self.fpu[st_i]; }
+                (0xda, 0xe9) => { // FUCOMPP
+                    let st1 = (self.fpu_top + 1) & 7;
+                    let a = self.fpu[top]; let b = self.fpu[st1];
+                    self.fpu_cmp(a, b);
+                    self.fpu_top = (self.fpu_top + 2) & 7;
+                }
+
+                (0xdb, 0xc0..=0xc7) => if !self.cf { self.fpu[top] = self.fpu[st_i]; }
+                (0xdb, 0xc8..=0xcf) => if !self.zf { self.fpu[top] = self.fpu[st_i]; }
+                (0xdb, 0xd0..=0xd7) => if !self.cf && !self.zf { self.fpu[top] = self.fpu[st_i]; }
+                (0xdb, 0xd8..=0xdf) => if !self.pf { self.fpu[top] = self.fpu[st_i]; }
+                (0xdb, 0xe2) => { self.fpu_sw &= 0x7f00; } // FNCLEX
+                (0xdb, 0xe3) => { self.fpu_top = 0; self.fpu_cw = 0x027f; self.fpu_sw = 0; }
+                (0xdb, 0xe8..=0xf7) => { let a = self.fpu[top]; let b = self.fpu[st_i]; self.fpu_cmp_eflags(a, b); }
+
+                (0xdc, 0xc0..=0xc7) => self.fpu[st_i] += self.fpu[top],
+                (0xdc, 0xc8..=0xcf) => self.fpu[st_i] *= self.fpu[top],
+                (0xdc, 0xe0..=0xe7) => self.fpu[st_i] = self.fpu[top] - self.fpu[st_i],
+                (0xdc, 0xe8..=0xef) => self.fpu[st_i] -= self.fpu[top],
+                (0xdc, 0xf0..=0xf7) => self.fpu[st_i] = self.fpu[top] / self.fpu[st_i],
+                (0xdc, 0xf8..=0xff) => self.fpu[st_i] /= self.fpu[top],
+
+                (0xdd, 0xd0..=0xdf) => {
+                    self.fpu[st_i] = self.fpu[top];
+                    if peek >= 0xd8 { self.fpu_top = (self.fpu_top + 1) & 7; }
+                }
+                (0xdd, 0xe0..=0xe7) => { let a = self.fpu[top]; let b = self.fpu[st_i]; self.fpu_cmp(a, b); }
+                (0xdd, 0xe8..=0xef) => { let a = self.fpu[top]; let b = self.fpu[st_i]; self.fpu_cmp(a, b); self.fpu_top = (self.fpu_top + 1) & 7; }
+
+                (0xde, 0xc0..=0xc7) => { self.fpu[st_i] += self.fpu[top]; self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xde, 0xc8..=0xcf) => { self.fpu[st_i] *= self.fpu[top]; self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xde, 0xd9) => { // FCOMPP
+                    let st1 = (self.fpu_top + 1) & 7;
+                    let a = self.fpu[top]; let b = self.fpu[st1];
+                    self.fpu_cmp(a, b);
+                    self.fpu_top = (self.fpu_top + 2) & 7;
+                }
+                (0xde, 0xe0..=0xe7) => { self.fpu[st_i] = self.fpu[top] - self.fpu[st_i]; self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xde, 0xe8..=0xef) => { self.fpu[st_i] -= self.fpu[top]; self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xde, 0xf0..=0xf7) => { self.fpu[st_i] = self.fpu[top] / self.fpu[st_i]; self.fpu_top = (self.fpu_top + 1) & 7; }
+                (0xde, 0xf8..=0xff) => { self.fpu[st_i] /= self.fpu[top]; self.fpu_top = (self.fpu_top + 1) & 7; }
+
+                (0xdf, 0xe0) => self.set_reg(RAX, 16, self.fpu_sw as u64, false),
+                (0xdf, 0xe8..=0xf7) => {
+                    let a = self.fpu[top]; let b = self.fpu[st_i];
+                    self.fpu_cmp_eflags(a, b);
+                    self.fpu_top = (self.fpu_top + 1) & 7;
+                }
+                _ => {}
             }
             return Ok(());
         }
         let (ext, rm) = self.decode_rm(mem, p, 0);
         if rm.is_reg { return Ok(()); }
+        let top = self.fpu_top & 7;
         match (op, ext & 7) {
-            (0xd9, 5) => self.fpu_cw = mem.u16(rm.addr),                // FLDCW
-            (0xd9, 7) => mem.w16(rm.addr, self.fpu_cw),                 // FNSTCW
-            (0xdd, 7) => mem.w16(rm.addr, self.fpu_sw),                 // FNSTSW
+            (0xd8, 0..=7) => {
+                let v = f32::from_bits(mem.u32(rm.addr)) as f64;
+                match ext & 7 {
+                    0 => self.fpu[top] += v,
+                    1 => self.fpu[top] *= v,
+                    2 => { let a = self.fpu[top]; self.fpu_cmp(a, v); }
+                    3 => { let a = self.fpu[top]; self.fpu_cmp(a, v); self.fpu_top = (self.fpu_top + 1) & 7; }
+                    4 => self.fpu[top] -= v,
+                    5 => self.fpu[top] = v - self.fpu[top],
+                    6 => self.fpu[top] /= v,
+                    _ => self.fpu[top] = v / self.fpu[top],
+                }
+            }
             (0xd9, 0) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = f32::from_bits(mem.u32(rm.addr)) as f64; }
-            (0xdd, 0) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = f64::from_bits(mem.u64(rm.addr)); }
-            (0xd9, 2) => mem.w32(rm.addr, (self.fpu[self.fpu_top] as f32).to_bits()),
-            (0xd9, 3) => { mem.w32(rm.addr, (self.fpu[self.fpu_top] as f32).to_bits()); self.fpu_top = (self.fpu_top + 1) & 7; }
-            (0xdd, 2) => mem.w64(rm.addr, self.fpu[self.fpu_top].to_bits()),
-            (0xdd, 3) => { mem.w64(rm.addr, self.fpu[self.fpu_top].to_bits()); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xd9, 2) => mem.w32(rm.addr, (self.fpu[top] as f32).to_bits()),
+            (0xd9, 3) => { mem.w32(rm.addr, (self.fpu[top] as f32).to_bits()); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xd9, 5) => self.fpu_cw = mem.u16(rm.addr),
+            (0xd9, 7) => mem.w16(rm.addr, self.fpu_cw),
+            (0xda, 0..=7) => {
+                let v = mem.u32(rm.addr) as i32 as f64;
+                match ext & 7 {
+                    0 => self.fpu[top] += v, 1 => self.fpu[top] *= v,
+                    2 => { let a = self.fpu[top]; self.fpu_cmp(a, v); }
+                    3 => { let a = self.fpu[top]; self.fpu_cmp(a, v); self.fpu_top = (self.fpu_top + 1) & 7; }
+                    4 => self.fpu[top] -= v, 5 => self.fpu[top] = v - self.fpu[top],
+                    6 => self.fpu[top] /= v, _ => self.fpu[top] = v / self.fpu[top],
+                }
+            }
             (0xdb, 0) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = mem.u32(rm.addr) as i32 as f64; }
+            (0xdb, 2) => mem.w32(rm.addr, self.fpu[top].round_ties_even() as i32 as u32),
+            (0xdb, 3) => { mem.w32(rm.addr, self.fpu[top].round_ties_even() as i32 as u32); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xdb, 5) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = Self::read_f80(mem, rm.addr); }
+            (0xdb, 7) => { Self::write_f80(mem, rm.addr, self.fpu[top]); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xdc, 0..=7) => {
+                let v = f64::from_bits(mem.u64(rm.addr));
+                match ext & 7 {
+                    0 => self.fpu[top] += v, 1 => self.fpu[top] *= v,
+                    2 => { let a = self.fpu[top]; self.fpu_cmp(a, v); }
+                    3 => { let a = self.fpu[top]; self.fpu_cmp(a, v); self.fpu_top = (self.fpu_top + 1) & 7; }
+                    4 => self.fpu[top] -= v, 5 => self.fpu[top] = v - self.fpu[top],
+                    6 => self.fpu[top] /= v, _ => self.fpu[top] = v / self.fpu[top],
+                }
+            }
+            (0xdd, 0) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = f64::from_bits(mem.u64(rm.addr)); }
+            (0xdd, 2) => mem.w64(rm.addr, self.fpu[top].to_bits()),
+            (0xdd, 3) => { mem.w64(rm.addr, self.fpu[top].to_bits()); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xdd, 7) => mem.w16(rm.addr, self.fpu_sw),
+            (0xde, 0..=7) => {
+                let v = mem.u16(rm.addr) as i16 as f64;
+                match ext & 7 {
+                    0 => self.fpu[top] += v, 1 => self.fpu[top] *= v,
+                    2 => { let a = self.fpu[top]; self.fpu_cmp(a, v); }
+                    3 => { let a = self.fpu[top]; self.fpu_cmp(a, v); self.fpu_top = (self.fpu_top + 1) & 7; }
+                    4 => self.fpu[top] -= v, 5 => self.fpu[top] = v - self.fpu[top],
+                    6 => self.fpu[top] /= v, _ => self.fpu[top] = v / self.fpu[top],
+                }
+            }
+            (0xdf, 0) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = mem.u16(rm.addr) as i16 as f64; }
+            (0xdf, 2) => mem.w16(rm.addr, self.fpu[top].round_ties_even() as i16 as u16),
+            (0xdf, 3) => { mem.w16(rm.addr, self.fpu[top].round_ties_even() as i16 as u16); self.fpu_top = (self.fpu_top + 1) & 7; }
             (0xdf, 5) => { self.fpu_top = self.fpu_top.wrapping_sub(1) & 7; self.fpu[self.fpu_top] = mem.u64(rm.addr) as i64 as f64; }
-            (0xdb, 3) => { mem.w32(rm.addr, self.fpu[self.fpu_top] as i32 as u32); self.fpu_top = (self.fpu_top + 1) & 7; }
-            (0xdf, 7) => { mem.w64(rm.addr, self.fpu[self.fpu_top] as i64 as u64); self.fpu_top = (self.fpu_top + 1) & 7; }
+            (0xdf, 7) => { mem.w64(rm.addr, self.fpu[top].round_ties_even() as i64 as u64); self.fpu_top = (self.fpu_top + 1) & 7; }
             _ => {}
         }
         Ok(())

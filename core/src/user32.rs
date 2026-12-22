@@ -9,6 +9,7 @@ use crate::ui::{self, Control, Dialog, Kind, ListItem, ToolbarBtn};
 pub const HWND_BASE: u64 = 0x1_0000;
 pub const HMENU_BASE: u64 = 0x4000_0000;
 pub const HIMGLIST_BASE: u64 = 0x5000_0000;
+pub const DEF_CONTROL_WNDPROC: u64 = 0x7100_0001;
 
 // GWL / GWLP indices
 pub const GWL_WNDPROC: i32 = -4;
@@ -64,8 +65,10 @@ pub struct Window {
     pub checked: bool,
     pub maximized: bool,
     pub is_dialog: bool,
+    pub owner_dialog: u64,
     pub dlg_proc: u64,
     pub dlg_result: Option<u64>,
+    pub props: HashMap<String, u64>,
     pub kind: Kind,
     pub multiline: bool,
     pub readonly: bool,
@@ -286,14 +289,16 @@ impl UserState {
             checked: false,
             maximized: style & 0x0100_0000 != 0,
             is_dialog,
+            owner_dialog: 0,
             dlg_proc,
             dlg_result: None,
+            props: HashMap::new(),
             kind,
             multiline,
             readonly,
             needs_paint: true,
             fb: None,
-            extra: vec![0; cb_extra.min(256)],
+            extra: vec![0; cb_extra.max(if is_dialog { 32 } else { 0 }).min(256)],
             progress: (0, 100, 0),
             selected_index: -1,
             list_columns: Vec::new(),
@@ -335,23 +340,32 @@ impl UserState {
     }
 
     pub fn create_dialog_from_template(&mut self, dlg: &Dialog, parent: u64, dlg_proc: u64) -> u64 {
+        let is_child_page = parent != 0 && (dlg.style & WS_CHILD != 0) && self.windows.contains_key(&parent);
+        let style = if is_child_page {
+            WS_CHILD | (if dlg.style & WS_VISIBLE != 0 { WS_VISIBLE } else { 0 })
+        } else {
+            WS_VISIBLE | 0x00C0_0000
+        };
+        let (x, y) = if is_child_page { (0, 0) } else { (40, 40) };
         let hwnd = self.create_window(
             0,
             "#32770",
             &dlg.title,
-            WS_VISIBLE | 0x00C0_0000,
-            40,
-            40,
+            style,
+            x,
+            y,
             dlg.w.max(1),
             dlg.h.max(1),
-            0, // top-level window for dialog rendering
+            if is_child_page { parent } else { 0 },
             0,
             0,
             true,
             dlg_proc,
         );
-        if let Some(w) = self.windows.get_mut(&hwnd) {
-            w.userdata = parent;
+        if !is_child_page {
+            if let Some(w) = self.windows.get_mut(&hwnd) {
+                w.owner_dialog = parent;
+            }
         }
         for c in &dlg.controls {
             let class_name = match c.kind {
@@ -451,7 +465,7 @@ impl UserState {
         };
         let menu = self.menus.get(&top.menu).map(|m| m.items.clone()).unwrap_or_default();
         let mut controls = Vec::new();
-        self.collect_controls(hwnd, 0, 0, &mut controls, 0);
+        self.collect_controls(hwnd, 0, 0, top.visible, top.enabled, &mut controls, 0);
         Some(Dialog {
             title: top.title.clone(),
             w: top.w.max(1),
@@ -465,13 +479,21 @@ impl UserState {
         })
     }
 
-    fn collect_controls(&self, parent: u64, ox: i32, oy: i32, out: &mut Vec<Control>, depth: usize) {
+    fn collect_controls(&self, parent: u64, ox: i32, oy: i32, parent_vis: bool, parent_en: bool, out: &mut Vec<Control>, depth: usize) {
         if depth > 6 { return; }
         let Some(p) = self.windows.get(&parent) else { return };
         for &ch in &p.children {
             let Some(w) = self.windows.get(&ch) else { continue };
             let abs_x = ox + w.x;
             let abs_y = oy + w.y;
+            let vis = parent_vis && w.visible;
+            let en = parent_en && w.enabled;
+            if w.is_dialog {
+                if !w.children.is_empty() {
+                    self.collect_controls(ch, abs_x, abs_y, vis, en, out, depth + 1);
+                }
+                continue;
+            }
             let list_columns = w.list_columns.iter().map(|c| c.0.clone()).collect();
             out.push(Control {
                 id: w.id,
@@ -481,8 +503,8 @@ impl UserState {
                 y: abs_y,
                 w: w.w,
                 h: w.h,
-                enabled: w.enabled,
-                visible: w.visible,
+                enabled: en,
+                visible: vis,
                 checked: w.checked,
                 multiline: w.multiline,
                 readonly: w.readonly,
@@ -494,7 +516,7 @@ impl UserState {
                 status_parts: w.status_parts.clone(),
             });
             if !w.children.is_empty() {
-                self.collect_controls(ch, abs_x, abs_y, out, depth + 1);
+                self.collect_controls(ch, abs_x, abs_y, vis, en, out, depth + 1);
             }
         }
     }
@@ -506,29 +528,72 @@ impl UserState {
         win.fb.as_ref().filter(|fb| fb.dirty)
     }
 
+    pub fn set_prop(&mut self, hwnd: u64, name: &str, val: u64) -> bool {
+        let Some(w) = self.windows.get_mut(&hwnd) else { return false };
+        w.props.insert(name.to_ascii_lowercase(), val);
+        true
+    }
+
+    pub fn get_prop(&self, hwnd: u64, name: &str) -> u64 {
+        self.windows.get(&hwnd)
+            .and_then(|w| w.props.get(&name.to_ascii_lowercase()).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn remove_prop(&mut self, hwnd: u64, name: &str) -> u64 {
+        self.windows.get_mut(&hwnd)
+            .and_then(|w| w.props.remove(&name.to_ascii_lowercase()))
+            .unwrap_or(0)
+    }
+
     pub fn get_window_long(&self, hwnd: u64, index: i32) -> u64 {
+        self.get_window_long_ex(hwnd, index, true)
+    }
+
+    pub fn get_window_long_ex(&self, hwnd: u64, index: i32, is_64: bool) -> u64 {
         let Some(w) = self.windows.get(&hwnd) else { return 0 };
+        let dlgproc_idx = if is_64 { 8 } else { 4 };
         match index {
-            GWL_WNDPROC => w.wndproc,
+            GWL_WNDPROC => if w.wndproc != 0 { w.wndproc } else { DEF_CONTROL_WNDPROC },
             GWL_HINSTANCE => w.hinstance,
-            GWL_HWNDPARENT => w.parent,
+            GWL_HWNDPARENT => if w.parent != 0 { w.parent } else { w.owner_dialog },
             GWL_ID => w.id as u64,
             GWL_STYLE => w.style as u64,
             GWL_EXSTYLE => w.ex_style as u64,
             GWL_USERDATA => w.userdata,
-            i if i >= 0 && (i as usize) + 8 <= w.extra.len() => {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&w.extra[i as usize..i as usize + 8]);
-                u64::from_le_bytes(b)
+            i if w.is_dialog && i == dlgproc_idx => w.dlg_proc,
+            i if i >= 0 => {
+                let sz = if is_64 { 8 } else { 4 };
+                let off = i as usize;
+                if off + sz <= w.extra.len() {
+                    if is_64 {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&w.extra[off..off + 8]);
+                        u64::from_le_bytes(b)
+                    } else {
+                        let mut b = [0u8; 4];
+                        b.copy_from_slice(&w.extra[off..off + 4]);
+                        u32::from_le_bytes(b) as u64
+                    }
+                } else { 0 }
             }
             _ => 0,
         }
     }
 
     pub fn set_window_long(&mut self, hwnd: u64, index: i32, val: u64) -> u64 {
+        self.set_window_long_ex(hwnd, index, val, true)
+    }
+
+    pub fn set_window_long_ex(&mut self, hwnd: u64, index: i32, val: u64, is_64: bool) -> u64 {
         let Some(w) = self.windows.get_mut(&hwnd) else { return 0 };
-        let old = match index {
-            GWL_WNDPROC => { let o = w.wndproc; w.wndproc = val; o }
+        let dlgproc_idx = if is_64 { 8 } else { 4 };
+        match index {
+            GWL_WNDPROC => {
+                let o = if w.wndproc != 0 { w.wndproc } else { DEF_CONTROL_WNDPROC };
+                w.wndproc = val;
+                o
+            }
             GWL_HINSTANCE => { let o = w.hinstance; w.hinstance = val; o }
             GWL_HWNDPARENT => { let o = w.parent; w.parent = val; o }
             GWL_ID => { let o = w.id as u64; w.id = val as u32; o }
@@ -541,19 +606,34 @@ impl UserState {
             }
             GWL_EXSTYLE => { let o = w.ex_style as u64; w.ex_style = val as u32; o }
             GWL_USERDATA => { let o = w.userdata; w.userdata = val; o }
+            i if w.is_dialog && i == dlgproc_idx => {
+                let o = w.dlg_proc;
+                w.dlg_proc = val;
+                if w.wndproc == o || w.wndproc == 0 {
+                    w.wndproc = val;
+                }
+                o
+            }
             i if i >= 0 => {
+                let sz = if is_64 { 8 } else { 4 };
                 let off = i as usize;
-                if off + 8 <= 256 {
-                    if w.extra.len() < off + 8 { w.extra.resize(off + 8, 0); }
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&w.extra[off..off + 8]);
-                    w.extra[off..off + 8].copy_from_slice(&val.to_le_bytes());
-                    u64::from_le_bytes(b)
+                if off + sz <= 256 {
+                    if w.extra.len() < off + sz { w.extra.resize(off + sz, 0); }
+                    if is_64 {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&w.extra[off..off + 8]);
+                        w.extra[off..off + 8].copy_from_slice(&val.to_le_bytes());
+                        u64::from_le_bytes(b)
+                    } else {
+                        let mut b = [0u8; 4];
+                        b.copy_from_slice(&w.extra[off..off + 4]);
+                        w.extra[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes());
+                        u32::from_le_bytes(b) as u64
+                    }
                 } else { 0 }
             }
             _ => 0,
-        };
-        old
+        }
     }
 }
 

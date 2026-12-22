@@ -93,6 +93,15 @@ pub fn serialize(d: &Dialog) -> String {
         if k.kind == Kind::Progress {
             s += &format!("prog\t{}\t{}\t{}\t{}\n", k.id, k.progress.0, k.progress.1, k.progress.2);
         }
+        if k.selected_index >= 0 {
+            s += &format!("sel\t{}\t{}\n", k.id, k.selected_index);
+        }
+        if k.multiline {
+            s += &format!("multi\t{}\t1\n", k.id);
+        }
+        if k.readonly {
+            s += &format!("ro\t{}\t1\n", k.id);
+        }
         for tb in &k.toolbar_buttons {
             s += &format!("tb\t{}\t{}\t{}\t{}\t{}\n", k.id, tb.id, tb.enabled as u8, tb.is_separator as u8, clean(&tb.text));
         }

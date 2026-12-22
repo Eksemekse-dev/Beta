@@ -3,9 +3,7 @@
 
 pub const BASE: u64 = 0x1_4000_0000;
 pub const SIZE: usize = 256 << 20;
-
 pub const KUSER_SHARED_DATA: u64 = 0x7ffe_0000;
-
 pub const BASE32: u64 = 0x0040_0000;
 
 pub struct Mem {
@@ -50,6 +48,65 @@ impl Mem {
             self.fault.get_or_insert(addr);
             None
         }
+    }
+
+    /// Sprawdza bez wywoływania błędu `fault`, czy zakres należy do pamięci gościa.
+    #[inline]
+    pub fn is_valid_range(&self, addr: u64, len: usize) -> bool {
+        if addr >= KUSER_SHARED_DATA && addr.saturating_add(len as u64) <= KUSER_SHARED_DATA + 4096 {
+            return true;
+        }
+        let o = addr.wrapping_sub(self.base);
+        addr >= self.base && len <= SIZE && o <= (SIZE - len) as u64
+    }
+
+    /// Odczyt bez wywoływania błędu `fault` (do bezpiecznej diagnostyki / IsBad*Ptr).
+    #[inline]
+    pub fn try_read(&self, addr: u64, n: usize) -> Option<u128> {
+        if n > 16 { return None; }
+        let mut b = [0u8; 16];
+        if addr >= KUSER_SHARED_DATA && addr.saturating_add(n as u64) <= KUSER_SHARED_DATA + 4096 {
+            let o = (addr - KUSER_SHARED_DATA) as usize;
+            b[..n].copy_from_slice(&self.kuser[o..o + n]);
+            return Some(u128::from_le_bytes(b));
+        }
+        let o = addr.wrapping_sub(self.base);
+        if addr >= self.base && n <= SIZE && o <= (SIZE - n) as u64 {
+            let oi = o as usize;
+            b[..n].copy_from_slice(&self.data[oi..oi + n]);
+            Some(u128::from_le_bytes(b))
+        } else {
+            None
+        }
+    }
+
+    pub fn try_u8(&self, a: u64) -> Option<u8> { self.try_read(a, 1).map(|v| v as u8) }
+    pub fn try_u16(&self, a: u64) -> Option<u16> { self.try_read(a, 2).map(|v| v as u16) }
+    pub fn try_u32(&self, a: u64) -> Option<u32> { self.try_read(a, 4).map(|v| v as u32) }
+    pub fn try_u64(&self, a: u64) -> Option<u64> { self.try_read(a, 8).map(|v| v as u64) }
+
+    pub fn try_wstr(&self, mut a: u64) -> Option<String> {
+        if a == 0 { return None; }
+        let mut v = Vec::new();
+        while v.len() < 32768 {
+            let c = self.try_u16(a)?;
+            if c == 0 { break; }
+            v.push(c);
+            a += 2;
+        }
+        Some(String::from_utf16_lossy(&v))
+    }
+
+    pub fn try_cstr(&self, mut a: u64) -> Option<String> {
+        if a == 0 { return None; }
+        let mut v = Vec::new();
+        while v.len() < 4096 {
+            let b = self.try_u8(a)?;
+            if b == 0 { break; }
+            v.push(b);
+            a += 1;
+        }
+        Some(String::from_utf8_lossy(&v).into_owned())
     }
 
     pub fn bytes(&mut self, addr: u64, len: usize) -> &[u8] {

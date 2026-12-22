@@ -97,6 +97,7 @@ pub struct Dialog {
     pub has_gdi: bool,
     pub gdi_w: u32,
     pub gdi_h: u32,
+    pub style: u32,
     pub menu: Vec<MenuItem>,
     pub controls: Vec<Control>,
 }
@@ -148,6 +149,7 @@ pub fn parse_dialog(m: &mut Mem, start: u64) -> Dialog {
     let mut d = Dialog {
         w: m.u16(p + 6) as i16 as i32,
         h: m.u16(p + 8) as i16 as i32,
+        style,
         ..Default::default()
     };
     p += 10;
