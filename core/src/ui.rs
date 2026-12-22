@@ -103,15 +103,22 @@ pub struct Dialog {
 }
 
 fn sz_or_ord(m: &mut Mem, p: &mut u64) -> (Option<u16>, String) {
-    let first = m.u16(*p);
+    let Some(first) = m.try_u16(*p) else { return (None, String::new()); };
     if first == 0xffff {
-        let ord = m.u16(*p + 2);
+        let ord = m.try_u16(*p + 2).unwrap_or(0);
         *p += 4;
         return (Some(ord), String::new());
     }
-    let s = m.wstr(*p);
-    *p += 2 * (s.encode_utf16().count() as u64 + 1);
-    (None, s)
+    let mut chars = Vec::new();
+    let mut cur = *p;
+    while chars.len() < 1024 {
+        let Some(c) = m.try_u16(cur) else { break; };
+        cur += 2;
+        if c == 0 { break; }
+        chars.push(c);
+    }
+    *p = cur;
+    (None, String::from_utf16_lossy(&chars))
 }
 
 pub fn classify_window(class_ord: Option<u16>, class_name: &str, style: u32) -> Kind {
@@ -139,16 +146,25 @@ pub fn classify_window(class_ord: Option<u16>, class_name: &str, style: u32) -> 
 
 /// Parsuje DLGTEMPLATE / DLGTEMPLATEEX z realnego zasobu PE.
 pub fn parse_dialog(m: &mut Mem, start: u64) -> Dialog {
-    let ex = m.u16(start) == 1 && m.u16(start + 2) == 0xffff;
+    if !m.is_valid_range(start, 18) {
+        return Dialog { w: 220, h: 100, ..Default::default() };
+    }
+    let ex = m.try_u16(start) == Some(1) && m.try_u16(start + 2) == Some(0xffff);
+    let hdr_len = if ex { 26 } else { 18 };
+    if !m.is_valid_range(start, hdr_len) {
+        return Dialog { w: 220, h: 100, ..Default::default() };
+    }
     let (style, mut p) = if ex {
-        (m.u32(start + 12), start + 16)
+        (m.try_u32(start + 12).unwrap_or(0), start + 16)
     } else {
-        (m.u32(start), start + 8)
+        (m.try_u32(start).unwrap_or(0), start + 8)
     };
-    let count = m.u16(p).min(512);
+    let count = m.try_u16(p).unwrap_or(0).min(256);
+    let raw_w = m.try_u16(p + 6).unwrap_or(200) as i16 as i32;
+    let raw_h = m.try_u16(p + 8).unwrap_or(100) as i16 as i32;
     let mut d = Dialog {
-        w: m.u16(p + 6) as i16 as i32,
-        h: m.u16(p + 8) as i16 as i32,
+        w: raw_w,
+        h: raw_h,
         style,
         ..Default::default()
     };
@@ -162,22 +178,24 @@ pub fn parse_dialog(m: &mut Mem, start: u64) -> Dialog {
     }
     for _ in 0..count {
         p = (p + 3) & !3;
+        let item_min = if ex { 24 } else { 18 };
+        if !m.is_valid_range(p, item_min) { break; }
         let (c_style, id) = if ex {
             p += 8; // helpID, exStyle
-            let c_style = m.u32(p);
+            let c_style = m.try_u32(p).unwrap_or(0);
             p += 4;
-            (c_style, m.u32(p + 8))
+            (c_style, m.try_u32(p + 8).unwrap_or(0))
         } else {
-            let c_style = m.u32(p);
+            let c_style = m.try_u32(p).unwrap_or(0);
             p += 8; // style, dwExtendedStyle
-            (c_style, m.u16(p + 8) as u32)
+            (c_style, m.try_u16(p + 8).unwrap_or(0) as u32)
         };
-        let [x, y, w, h] = [0, 2, 4, 6].map(|o| m.u16(p + o) as i16 as i32);
+        let [x, y, w, h] = [0, 2, 4, 6].map(|o| m.try_u16(p + o).unwrap_or(0) as i16 as i32);
         p += if ex { 12 } else { 10 };
         let (class, name) = sz_or_ord(m, &mut p);
         let text = sz_or_ord(m, &mut p).1;
-        let extra = m.u16(p) as u64;
-        p += 2 + extra;
+        let Some(extra) = m.try_u16(p).map(|v| v as u64) else { break; };
+        p += 2 + extra.min(4096);
         let kind = classify_window(class, &name, c_style);
         let multiline = kind == Kind::Edit && (c_style & 0x0004 != 0);
         let readonly = kind == Kind::Edit && (c_style & 0x0800 != 0);
@@ -185,16 +203,22 @@ pub fn parse_dialog(m: &mut Mem, start: u64) -> Dialog {
             id,
             kind,
             text,
-            x,
-            y,
-            w,
-            h,
+            x: x.clamp(-64, 1200),
+            y: y.clamp(-64, 900),
+            w: w.clamp(0, 1200),
+            h: h.clamp(0, 900),
             enabled: c_style & 0x0800_0000 == 0,
             visible: c_style & 0x1000_0000 != 0,
             multiline,
             readonly,
             ..Default::default()
         });
+    }
+    if d.w <= 0 || d.h <= 0 || d.w > 1200 || d.h > 900 {
+        let max_r = d.controls.iter().filter(|c| c.visible).map(|c| c.x + c.w).max().unwrap_or(200);
+        let max_b = d.controls.iter().filter(|c| c.visible).map(|c| c.y + c.h.min(60)).max().unwrap_or(90);
+        d.w = if d.w <= 0 || d.w > 1200 { (max_r + 8).clamp(160, 600) } else { d.w };
+        d.h = if d.h <= 0 || d.h > 900 { (max_b + 8).clamp(60, 480) } else { d.h };
     }
     d
 }

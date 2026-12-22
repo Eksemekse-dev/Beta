@@ -141,11 +141,86 @@ fn subsystem_name(sub: u16) -> &'static str {
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() { return None; }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let first = needle[0];
+    let limit = haystack.len() - needle.len() + 1;
+    let mut i = 0;
+    while i < limit {
+        if let Some(rel) = haystack[i..limit].iter().position(|&b| b == first) {
+            let pos = i + rel;
+            if &haystack[pos..pos + needle.len()] == needle {
+                return Some(pos);
+            }
+            i = pos + 1;
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
-/// Analizuje dowolny plik PE (x86, x64, ARM, ARM64) na potrzeby diagnostyki w Dzienniku.
-pub fn inspect(file: &[u8]) -> Result<PeInfo, String> {
+/// Odczytuje tylko nagłówki i sekcje PE z dysku (bez ładowania 200 MB+ overlay do RAM).
+/// Zwraca `(pe_bytes, total_file_len, overlay_head)`.
+pub fn read_pe_bytes(path: &std::path::Path) -> Result<(Vec<u8>, u64, Vec<u8>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("nie można otworzyć {}: {e}", path.display()))?;
+    let total_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let head_len = (total_len.min(65536)) as usize;
+    let mut head = vec![0u8; head_len];
+    f.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let mut need_end = head_len as u64;
+    if head.get(..2) == Some(b"MZ") && head.len() >= 0x40 {
+        if let Ok(pe) = le32(&head, 0x3c) {
+            let pe = pe as usize;
+            if pe.saturating_add(24) <= head.len() && le32(&head, pe).ok() == Some(0x4550) {
+                let nsec = le16(&head, pe + 6).unwrap_or(0) as usize;
+                let opt = pe + 24;
+                let opt_size = le16(&head, pe + 20).unwrap_or(0) as usize;
+                let sec_off = opt + opt_size;
+                let table_end = sec_off.saturating_add(nsec.min(96) * 40);
+                if table_end > head.len() && (table_end as u64) <= total_len {
+                    let read_to = (table_end as u64).min(MAX_IMAGE as u64) as usize;
+                    head.resize(read_to, 0);
+                    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                    f.read_exact(&mut head).map_err(|e| e.to_string())?;
+                }
+                if opt + 64 <= head.len() {
+                    let hdr_sz = le32(&head, opt + 60).unwrap_or(0) as u64;
+                    need_end = need_end.max(hdr_sz);
+                }
+                for s in 0..nsec.min(96) {
+                    let h = sec_off + 40 * s;
+                    if h + 40 > head.len() { break; }
+                    let rsize = le32(&head, h + 16).unwrap_or(0) as u64;
+                    let raw = le32(&head, h + 20).unwrap_or(0) as u64;
+                    if rsize > 0 {
+                        need_end = need_end.max(raw.saturating_add(rsize));
+                    }
+                }
+            }
+        }
+    }
+    let read_len = need_end.min(total_len).min(MAX_IMAGE as u64) as usize;
+    if read_len > head.len() {
+        let old_len = head.len();
+        head.resize(read_len, 0);
+        f.seek(SeekFrom::Start(old_len as u64)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut head[old_len..]).map_err(|e| e.to_string())?;
+    }
+    let overlay_start = head.len() as u64;
+    let mut overlay_head = Vec::new();
+    if overlay_start < total_len {
+        let peek = (total_len - overlay_start).min(256 << 10) as usize;
+        overlay_head.resize(peek, 0);
+        f.seek(SeekFrom::Start(overlay_start)).map_err(|e| e.to_string())?;
+        let n = f.read(&mut overlay_head).unwrap_or(0);
+        overlay_head.truncate(n);
+    }
+    Ok((head, total_len, overlay_head))
+}
+
+/// Analizuje plik PE bez konieczności wczytywania wielkiego overlay do pamięci.
+pub fn inspect_with_len(file: &[u8], total_file_len: u64, overlay_head: &[u8]) -> Result<PeInfo, String> {
     if file.get(..2) != Some(b"MZ") {
         return Err("to nie jest plik .exe (brak nagłówka MZ)".into());
     }
@@ -227,15 +302,20 @@ pub fn inspect(file: &[u8]) -> Result<PeInfo, String> {
         }
     }
 
-    let overlay_bytes = file.len().saturating_sub(max_raw_end);
-    let overlay_slice = if max_raw_end < file.len() { &file[max_raw_end..] } else { &[] };
+    let overlay_bytes = (total_file_len as usize).saturating_sub(max_raw_end);
+    let overlay_slice = if max_raw_end < file.len() {
+        &file[max_raw_end..file.len().min(max_raw_end.saturating_add(256 << 10))]
+    } else {
+        overlay_head
+    };
     let overlay_7z_offset = find_bytes(overlay_slice, b"7z\xbc\xaf\x27\x1c").map(|o| max_raw_end + o);
 
-    let scan_head = &file[..file.len().min(2 << 20)];
+    let scan_head = &file[..file.len().min(1 << 20)];
+    let nsis_peek = overlay_slice.get(..overlay_slice.len().min(65536)).unwrap_or(&[]);
     let has_sec = |s: &str| sections.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(s));
     let installer_hint = if has_sec(".wixburn") {
         Some("WiX Burn (instalator)")
-    } else if has_sec(".ndata") || find_bytes(scan_head, b"NullsoftInst").is_some() || find_bytes(overlay_slice.get(..overlay_slice.len().min(65536)).unwrap_or(&[]), b"NullsoftInst").is_some() {
+    } else if has_sec(".ndata") || find_bytes(scan_head, b"NullsoftInst").is_some() || find_bytes(nsis_peek, b"NullsoftInst").is_some() {
         Some("NSIS (instalator)")
     } else if find_bytes(scan_head, b"Inno Setup").is_some() {
         Some("Inno Setup (instalator)")
@@ -263,6 +343,11 @@ pub fn inspect(file: &[u8]) -> Result<PeInfo, String> {
         overlay_7z_offset,
         installer_hint,
     })
+}
+
+/// Analizuje dowolny plik PE (x86, x64, ARM, ARM64) na potrzeby diagnostyki w Dzienniku.
+pub fn inspect(file: &[u8]) -> Result<PeInfo, String> {
+    inspect_with_len(file, file.len() as u64, &[])
 }
 
 fn le16(d: &[u8], o: usize) -> Result<u16, String> {
@@ -587,12 +672,17 @@ fn dir_find(m: &mut Mem, root: u64, dir: u64, want_id: Option<u32>, want_name: O
     None
 }
 
-/// Szuka zasobu (typ, id) i zwraca (adres, rozmiar).
+/// Szuka zasobu (typ, id) w głównym module i zwraca (adres, rozmiar).
 pub fn resource(m: &mut Mem, root: u64, kind: u32, id: u32) -> Option<(u64, u32)> {
-    resource_ex(m, root, Some(kind), None, Some(id), None)
+    resource_ex_at(m, m.base, root, Some(kind), None, Some(id), None)
 }
 
-/// Szuka zasobu po nazwie lub identyfikatorze (wspiera `MAKEINTRESOURCEW` i napisy).
+/// Szuka zasobu (typ, id) w module załadowanym pod `mod_base`.
+pub fn resource_at(m: &mut Mem, mod_base: u64, root: u64, kind: u32, id: u32) -> Option<(u64, u32)> {
+    resource_ex_at(m, mod_base, root, Some(kind), None, Some(id), None)
+}
+
+/// Szuka zasobu po nazwie lub identyfikatorze w module głównym.
 pub fn resource_ex(
     m: &mut Mem,
     root: u64,
@@ -601,7 +691,20 @@ pub fn resource_ex(
     name_id: Option<u32>,
     name_str: Option<&str>,
 ) -> Option<(u64, u32)> {
-    if root == 0 { return None; }
+    resource_ex_at(m, m.base, root, kind_id, kind_name, name_id, name_str)
+}
+
+/// Szuka zasobu po nazwie lub identyfikatorze w module załadowanym pod `mod_base`.
+pub fn resource_ex_at(
+    m: &mut Mem,
+    mod_base: u64,
+    root: u64,
+    kind_id: Option<u32>,
+    kind_name: Option<&str>,
+    name_id: Option<u32>,
+    name_str: Option<&str>,
+) -> Option<(u64, u32)> {
+    if root == 0 || mod_base == 0 { return None; }
     let a = dir_find(m, root, root, kind_id, kind_name)?;
     if a & 0x8000_0000 == 0 { return None; }
     let b = dir_find(m, root, root + (a & 0x7fff_ffff) as u64, name_id, name_str)?;
@@ -612,7 +715,9 @@ pub fn resource_ex(
     let rva = m.u32(leaf) as u64;
     let len = m.u32(leaf + 4);
     if rva == 0 || len > MAX_IMAGE as u32 { return None; }
-    Some((m.base + rva, len))
+    let addr = mod_base.checked_add(rva)?;
+    if !m.is_valid_range(addr, len as usize) { return None; }
+    Some((addr, len))
 }
 
 /// Zwraca listę wszystkich identyfikatorów zasobów danego typu.
@@ -630,9 +735,13 @@ pub fn list_resources(m: &mut Mem, root: u64, kind: u32) -> Vec<u32> {
 
 /// Odczytuje napis z zasobu `RT_STRING` (blok `(id >> 4) + 1`, indeks `id & 0xf`).
 pub fn load_string(m: &mut Mem, root: u64, id: u32) -> Option<String> {
+    load_string_at(m, m.base, root, id)
+}
+
+pub fn load_string_at(m: &mut Mem, mod_base: u64, root: u64, id: u32) -> Option<String> {
     let block_id = (id >> 4) + 1;
     let index = (id & 0xf) as usize;
-    let (addr, size) = resource(m, root, RT_STRING, block_id)?;
+    let (addr, size) = resource_at(m, mod_base, root, RT_STRING, block_id)?;
     let end = addr + size as u64;
     let mut p = addr;
     for i in 0..16 {
@@ -731,7 +840,11 @@ fn parse_menu_items(m: &mut Mem, p: &mut u64, end: u64, ex: bool, depth: usize) 
 
 /// Parsuje zasób `RT_MENU` (`MENUITEMTEMPLATE` i `MENUEX_TEMPLATE_HEADER`).
 pub fn load_menu(m: &mut Mem, root: u64, id: u32) -> Option<Vec<MenuItem>> {
-    let (addr, size) = resource(m, root, RT_MENU, id)?;
+    load_menu_at(m, m.base, root, id)
+}
+
+pub fn load_menu_at(m: &mut Mem, mod_base: u64, root: u64, id: u32) -> Option<Vec<MenuItem>> {
+    let (addr, size) = resource_at(m, mod_base, root, RT_MENU, id)?;
     if size < 4 { return None; }
     let end = addr + size as u64;
     let ver = m.u16(addr);
@@ -828,7 +941,11 @@ pub fn decode_dib(data: &[u8]) -> Option<BitmapData> {
 
 /// Ładuje bitmapę `RT_BITMAP` z zasobów PE.
 pub fn load_bitmap(m: &mut Mem, root: u64, id: u32) -> Option<BitmapData> {
-    let (addr, size) = resource(m, root, RT_BITMAP, id)?;
+    load_bitmap_at(m, m.base, root, id)
+}
+
+pub fn load_bitmap_at(m: &mut Mem, mod_base: u64, root: u64, id: u32) -> Option<BitmapData> {
+    let (addr, size) = resource_at(m, mod_base, root, RT_BITMAP, id)?;
     let data = m.bytes(addr, size as usize).to_vec();
     decode_dib(&data)
 }
@@ -907,5 +1024,46 @@ mod tests {
         assert_eq!(info.arch, "x86 32-bit");
         assert!(!info.is_pe32_plus);
         assert_eq!(info.subsystem, "GUI (Windows)");
+    }
+
+    #[test]
+    fn zasob_z_relokowanego_modulu_uzywa_bazy_modulu() {
+        let mut m = Mem::new_at(BASE32);
+        let mod_base = BASE32 + 0x10_0000;
+        let root = mod_base + 0x1000;
+        // Poziom 1: typ RT_DIALOG (5) -> podkatalog +0x20
+        m.w16(root + 14, 1);
+        m.w32(root + 16, RT_DIALOG);
+        m.w32(root + 20, 0x8000_0020);
+        // Poziom 2: id 101 -> podkatalog +0x40
+        m.w16(root + 0x20 + 14, 1);
+        m.w32(root + 0x20 + 16, 101);
+        m.w32(root + 0x20 + 20, 0x8000_0040);
+        // Poziom 3: język 1033 -> liść +0x60
+        m.w16(root + 0x40 + 14, 1);
+        m.w32(root + 0x40 + 16, 1033);
+        m.w32(root + 0x40 + 20, 0x60);
+        // Liść: RVA 0x2000 (względem mod_base!), rozmiar 32
+        m.w32(root + 0x60, 0x2000);
+        m.w32(root + 0x64, 32);
+        let (addr, len) = resource_at(&mut m, mod_base, root, RT_DIALOG, 101).unwrap();
+        assert_eq!(addr, mod_base + 0x2000);
+        assert_eq!(len, 32);
+    }
+
+    #[test]
+    fn inspect_with_len_duzy_overlay() {
+        let mut pe = vec![0u8; 512];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
+        pe[0x86..0x88].copy_from_slice(&0u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&0xe0u16.to_le_bytes());
+        pe[0x98..0x9a].copy_from_slice(&0x010bu16.to_le_bytes());
+        pe[0xdc..0xde].copy_from_slice(&2u16.to_le_bytes());
+        let info = inspect_with_len(&pe, 200 << 20, b"NullsoftInst").unwrap();
+        assert_eq!(info.overlay_bytes, 200 << 20);
+        assert_eq!(info.installer_hint, Some("NSIS (instalator)"));
     }
 }

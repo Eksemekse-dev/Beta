@@ -173,6 +173,10 @@ pub struct Machine<'a> {
     logged_classes: Vec<String>,
     logged_dlls: Vec<String>,
     gdi_logged: bool,
+    preferred_arch: Option<Arch>,
+    last_refresh: std::time::Instant,
+    write_count: u64,
+    io_buf: Vec<u8>,
     x86: Option<X86Cpu>,
     base: u64,
     heap_end: u64,
@@ -232,11 +236,28 @@ fn fill_toolbar_labels_from_menu(d: &mut crate::ui::Dialog) {
 
 impl<'a> Machine<'a> {
     pub fn new(exe: PathBuf, drive: PathBuf, args: &str, host: &'a mut dyn Host) -> Result<Self, String> {
-        let file = std::fs::read(&exe).map_err(|e| format!("nie można otworzyć {}: {e}", exe.display()))?;
+        Self::new_with_arch(exe, drive, args, None, host)
+    }
+
+    pub fn new_with_arch(
+        exe: PathBuf,
+        drive: PathBuf,
+        args: &str,
+        preferred_arch: Option<&str>,
+        host: &'a mut dyn Host,
+    ) -> Result<Self, String> {
+        let chosen_arch = preferred_arch.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "x86" => Some(Arch::X86),
+            "x64" | "amd64" => Some(Arch::X64),
+            "arm64" | "aarch64" => Some(Arch::Arm64),
+            _ => None,
+        });
+        let (file, total_file_len, overlay_head) = pe::read_pe_bytes(&exe)?;
         let exe_name = exe.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| exe.display().to_string());
-        match pe::inspect(&file) {
+        let inspected = pe::inspect_with_len(&file, total_file_len, &overlay_head);
+        let info_ok = match &inspected {
             Ok(info) => {
-                host.log(&format!("=== WinLite PE: {exe_name} ({} B) ===", file.len()));
+                host.log(&format!("=== WinLite PE: {exe_name} ({total_file_len} B) ==="));
                 host.log(&format!(
                     "architektura: {} ({:#06x}), {}, podsystem: {}",
                     info.arch,
@@ -271,13 +292,13 @@ impl<'a> Machine<'a> {
                     let suffix = if info.import_dlls.len() > 16 { ", ..." } else { "" };
                     host.log(&format!("importy DLL ({}): {}{suffix}", info.import_dlls.len(), dlls.join(", ")));
                 }
+                Some(info.clone())
             }
             Err(e) => {
                 host.log(&format!("[err] {exe_name}: {e}"));
-                return Err(e);
+                return Err(e.clone());
             }
-        }
-        let info_ok = pe::inspect(&file).ok();
+        };
         let target_base = if let Some(ref info) = info_ok {
             if !info.has_relocs && info.image_base >= 0x10000 && (info.machine != 0x014c || info.image_base < 0xf000_0000) {
                 info.image_base
@@ -359,6 +380,10 @@ impl<'a> Machine<'a> {
             logged_classes: Vec::new(),
             logged_dlls: Vec::new(),
             gdi_logged: false,
+            preferred_arch: chosen_arch,
+            last_refresh: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            write_count: 0,
+            io_buf: Vec::new(),
             x86: None,
             base,
             heap_end,
@@ -375,6 +400,12 @@ impl<'a> Machine<'a> {
         let a = m.alloc(cmd.len() as u64 + 1);
         m.mem.write_bytes(a, cmd.as_bytes());
         m.static_strings.insert("cmda", a);
+        let env_arch = m.preferred_arch.unwrap_or(m.img.arch);
+        let proc_arch = match env_arch {
+            Arch::Arm64 => "PROCESSOR_ARCHITECTURE=ARM64",
+            Arch::X64 => "PROCESSOR_ARCHITECTURE=AMD64",
+            Arch::X86 => "PROCESSOR_ARCHITECTURE=x86",
+        };
         let env = m.new_wstr_multi(&[
             "PATH=C:\\Windows\\System32;C:\\Windows",
             "SystemRoot=C:\\Windows",
@@ -382,8 +413,10 @@ impl<'a> Machine<'a> {
             "TEMP=C:\\Temp",
             "TMP=C:\\Temp",
             "ProgramFiles=C:\\Program Files",
+            "ProgramFiles(x86)=C:\\Program Files (x86)",
             "USERPROFILE=C:\\Users\\Public",
             "APPDATA=C:\\Users\\Public\\AppData\\Roaming",
+            proc_arch,
         ]);
         m.static_strings.insert("env", env);
         // Podmień importy DANYCH z msvcrt.dll (_fmode, _commode, _acmdln, _adjust_fdiv, ...) na prawdziwe zmienne w pamięci gościa.
@@ -546,7 +579,9 @@ impl<'a> Machine<'a> {
 
     pub fn log_mode(&mut self, jit: bool) {
         self.host.log(if jit { "tryb: JIT" } else { "tryb: interpreter" });
-        if self.img.arch != Arch::Arm64 {
+        if let Some(pa) = self.preferred_arch {
+            self.host.log(&format!("[arch] wybrana architektura: {}", pa.name()));
+        } else if self.img.arch != Arch::Arm64 {
             self.host.log(&format!("[arch] aktywna warstwa: {} (interpreter CPU)", self.img.arch.name()));
         }
     }
@@ -605,6 +640,9 @@ impl<'a> Machine<'a> {
         }
         let count = self.x86.as_ref().map_or(self.cpu.count, |x| x.count);
         let elapsed_ms = self.start_instant.elapsed().as_millis();
+        if self.write_count > 25 {
+            self.host.log(&format!("[fs] zapisano łącznie {} plików", self.write_count));
+        }
         self.host.log(&format!("[exit] kod={code} czas={elapsed_ms} ms instrukcje={count}"));
         Ok(code)
     }
@@ -1012,13 +1050,14 @@ impl<'a> Machine<'a> {
             && !s.starts_with("c:\\windows\\");
         if has_explicit_non_sys || !Self::is_core_emulated_dll(&short) {
             if let Some((win_path, host_path)) = self.resolve_dll_path(&s) {
-                if let Ok(bytes) = std::fs::read(&host_path) {
-                    if let Ok(info) = pe::inspect(&bytes) {
+                if let Ok((bytes, total_len, overlay_head)) = pe::read_pe_bytes(&host_path) {
+                    if let Ok(info) = pe::inspect_with_len(&bytes, total_len, &overlay_head) {
                         let same_arch = matches!(
                             (self.img.arch, info.machine),
                             (Arch::Arm64, 0xaa64) | (Arch::X64, 0x8664) | (Arch::X86, 0x014c)
                         );
-                        if same_arch {
+                        let as_datafile = (flags & 0x0000_0002) != 0;
+                        if same_arch || as_datafile {
                             let mod_base = self.alloc_aligned(info.size_of_image as u64, 0x1_0000);
                             if mod_base != 0 {
                                 let imp_start = self.img.imports.len();
@@ -1350,7 +1389,12 @@ impl<'a> Machine<'a> {
         }
         match o.open(&path) {
             Ok(f) => {
-                if write { self.host.log(&format!("zapis: {win}")); }
+                if write {
+                    self.write_count += 1;
+                    if self.write_count <= 25 {
+                        self.host.log(&format!("zapis: {win}"));
+                    }
+                }
                 self.last_error = if existed && matches!(disposition, 2 | 4) { ERR_ALREADY_EXISTS } else { 0 };
                 self.add_handle(Handle::File(f))
             }
@@ -1496,7 +1540,14 @@ impl<'a> Machine<'a> {
             if let Some(fb) = self.user.active_framebuffer() {
                 self.host.framebuffer(fb.w, fb.h, &fb.pixels);
             }
+            self.last_refresh = std::time::Instant::now();
             self.host.update(&d);
+        }
+    }
+
+    fn refresh_throttled(&mut self) {
+        if self.last_refresh.elapsed() >= std::time::Duration::from_millis(50) {
+            self.refresh();
         }
     }
 
@@ -1555,7 +1606,7 @@ impl<'a> Machine<'a> {
             WM_SETTEXT => {
                 let s = self.mem.wstr(lp);
                 if let Some(w) = self.user.windows.get_mut(&hwnd) { w.title = s; }
-                self.refresh();
+                self.refresh_throttled();
                 return Ok(1);
             }
             WM_GETTEXT => {
@@ -1626,15 +1677,58 @@ impl<'a> Machine<'a> {
                     .and_then(|it| it.cols.first()).map_or(0, |s| s.encode_utf16().count());
                 return Ok(n as u64);
             }
-            CB_ADDSTRING => {
+            CB_ADDSTRING | 0x014A => { // CB_ADDSTRING / CB_INSERTSTRING
                 let text = self.mem.wstr(lp);
                 let idx = if let Some(w) = self.user.windows.get_mut(&hwnd) {
-                    let i = w.list_items.len() as u32;
-                    w.list_items.push(ListItem { index: i, cols: vec![text], is_dir: false, selected: false, lparam: 0 });
-                    i as u64
+                    let insert_at = if msg == 0x014A && (wp as i32) >= 0 && (wp as usize) < w.list_items.len() {
+                        wp as usize
+                    } else {
+                        w.list_items.len()
+                    };
+                    w.list_items.insert(insert_at, ListItem { index: insert_at as u32, cols: vec![text], is_dir: false, selected: false, lparam: 0 });
+                    for (k, it) in w.list_items.iter_mut().enumerate() { it.index = k as u32; }
+                    insert_at as u64
                 } else { 0 };
-                self.refresh();
+                self.refresh_throttled();
                 return Ok(idx);
+            }
+            0x0150 => { // CB_GETITEMDATA
+                return Ok(win.list_items.get(wp as usize).map_or(INVALID, |it| it.lparam));
+            }
+            0x0151 => { // CB_SETITEMDATA
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    if let Some(it) = w.list_items.get_mut(wp as usize) {
+                        it.lparam = lp;
+                        return Ok(wp);
+                    }
+                }
+                return Ok(INVALID);
+            }
+            0x0158 | 0x014C => { // CB_FINDSTRINGEXACT / CB_FINDSTRING
+                let needle = self.mem.wstr(lp).to_ascii_lowercase();
+                let start = if (wp as i32) < 0 { 0usize } else { (wp as usize) + 1 };
+                for (i, it) in win.list_items.iter().enumerate().skip(start) {
+                    let hay = it.cols.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                    if (msg == 0x0158 && hay == needle) || (msg == 0x014C && hay.starts_with(&needle)) {
+                        return Ok(i as u64);
+                    }
+                }
+                return Ok(INVALID);
+            }
+            0x014D => { // CB_SELECTSTRING
+                let needle = self.mem.wstr(lp).to_ascii_lowercase();
+                let start = if (wp as i32) < 0 { 0usize } else { (wp as usize) + 1 };
+                if let Some(w) = self.user.windows.get_mut(&hwnd) {
+                    for (i, it) in w.list_items.iter().enumerate().skip(start) {
+                        let hay = it.cols.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                        if hay.starts_with(&needle) {
+                            w.selected_index = i as i32;
+                            self.refresh_throttled();
+                            return Ok(i as u64);
+                        }
+                    }
+                }
+                return Ok(INVALID);
             }
             CB_DELETESTRING => {
                 let cnt = if let Some(w) = self.user.windows.get_mut(&hwnd) {
@@ -1677,13 +1771,13 @@ impl<'a> Machine<'a> {
             PBM_SETPOS => {
                 let old = win.progress.2;
                 if let Some(w) = self.user.windows.get_mut(&hwnd) { w.progress.2 = wp as u32; }
-                self.refresh();
+                self.refresh_throttled();
                 return Ok(old as u64);
             }
             PBM_DELTAPOS => {
                 let old = win.progress.2;
                 if let Some(w) = self.user.windows.get_mut(&hwnd) { w.progress.2 = w.progress.2.wrapping_add(wp as u32); }
-                self.refresh();
+                self.refresh_throttled();
                 return Ok(old as u64);
             }
             // TOOLBAR
@@ -1744,7 +1838,7 @@ impl<'a> Machine<'a> {
                     if idx >= w.status_parts.len() { w.status_parts.resize(idx + 1, String::new()); }
                     w.status_parts[idx] = text;
                 }
-                self.refresh();
+                self.refresh_throttled();
                 return Ok(1);
             }
             // LISTVIEW (SysListView32)
@@ -2008,11 +2102,13 @@ impl<'a> Machine<'a> {
         Ok(handled)
     }
 
-    fn resources_for(&self, hmod: u64) -> u64 {
+    fn module_res_for(&self, hmod: u64) -> (u64, u64) {
         if hmod == 0 || hmod == self.base {
-            self.img.resources
+            (self.base, self.img.resources)
+        } else if let Some(img) = self.module_images.get(&hmod) {
+            (img.load_base, img.resources)
         } else {
-            self.module_images.get(&hmod).map_or(self.img.resources, |img| img.resources)
+            (self.base, self.img.resources)
         }
     }
 
@@ -2022,9 +2118,9 @@ impl<'a> Machine<'a> {
 
     fn create_dialog(&mut self, hmod: u64, res_ptr: u64, parent: u64, dlg_proc: u64, init_param: u64, is_wide: bool) -> Result<u64, String> {
         let (rid, rname) = if is_wide { self.str_or_int_res(res_ptr) } else { self.str_or_int_res_a(res_ptr) };
-        let res_root = self.resources_for(hmod);
-        let found = pe::resource_ex(&mut self.mem, res_root, Some(pe::RT_DIALOG), None, rid, rname.as_deref())
-            .or_else(|| pe::resource_ex(&mut self.mem, self.img.resources, Some(pe::RT_DIALOG), None, rid, rname.as_deref()));
+        let (mod_base, res_root) = self.module_res_for(hmod);
+        let found = pe::resource_ex_at(&mut self.mem, mod_base, res_root, Some(pe::RT_DIALOG), None, rid, rname.as_deref())
+            .or_else(|| pe::resource_ex_at(&mut self.mem, self.base, self.img.resources, Some(pe::RT_DIALOG), None, rid, rname.as_deref()));
         let Some((addr, _)) = found else {
             self.host.log(&format!("[dlg] id={rid:?}/{rname:?} brak zasobu RT_DIALOG"));
             return Ok(0);
@@ -2099,8 +2195,8 @@ impl<'a> Machine<'a> {
         if parent == 0 && menu_or_id == 0 {
             if let Some(cls) = self.user.get_class(&class_name).cloned() {
                 if cls.menu_id != 0 {
-                    let res_root = self.resources_for(hinstance);
-                    if let Some(items) = pe::load_menu(&mut self.mem, res_root, cls.menu_id) {
+                    let (mod_base, res_root) = self.module_res_for(hinstance);
+                    if let Some(items) = pe::load_menu_at(&mut self.mem, mod_base, res_root, cls.menu_id) {
                         self.host.log(&format!("[menu] id={} pozycje={}", cls.menu_id, items.len()));
                         actual_menu = self.user.add_menu(items);
                     }
@@ -2503,6 +2599,12 @@ impl<'a> Machine<'a> {
                     "TEMP" | "TMP" => Some("C:\\Temp".to_string()),
                     "WINDIR" | "SYSTEMROOT" => Some("C:\\Windows".to_string()),
                     "PROGRAMFILES" => Some("C:\\Program Files".to_string()),
+                    "PROGRAMFILES(X86)" => Some("C:\\Program Files (x86)".to_string()),
+                    "PROCESSOR_ARCHITECTURE" => Some(match self.preferred_arch.unwrap_or(self.img.arch) {
+                        Arch::Arm64 => "ARM64",
+                        Arch::X64 => "AMD64",
+                        Arch::X86 => "x86",
+                    }.to_string()),
                     "PATH" => Some("C:\\Windows\\System32;C:\\Windows".to_string()),
                     _ => None,
                 };
@@ -2631,7 +2733,7 @@ impl<'a> Machine<'a> {
             "VerifyVersionInfoW" | "VerifyVersionInfoA" => 1,
             "GetSystemInfo" => {
                 if a[0] != 0 {
-                    let arch_id = match self.img.arch {
+                    let arch_id = match self.preferred_arch.unwrap_or(self.img.arch) {
                         Arch::Arm64 => 12,
                         Arch::X64 => 9,
                         Arch::X86 => 0,
@@ -2781,8 +2883,8 @@ impl<'a> Machine<'a> {
                 let is_wide = name.ends_with('W');
                 let (tid, tname) = if is_wide { self.str_or_int_res(a[2]) } else { self.str_or_int_res_a(a[2]) };
                 let (nid, nname) = if is_wide { self.str_or_int_res(a[1]) } else { self.str_or_int_res_a(a[1]) };
-                let root = self.resources_for(a[0]);
-                pe::resource_ex(&mut self.mem, root, tid, tname.as_deref(), nid, nname.as_deref())
+                let (mod_base, root) = self.module_res_for(a[0]);
+                pe::resource_ex_at(&mut self.mem, mod_base, root, tid, tname.as_deref(), nid, nname.as_deref())
                     .map(|(addr, sz)| {
                         let res = self.alloc(16);
                         self.mem.w64(res, addr);
@@ -2829,10 +2931,6 @@ impl<'a> Machine<'a> {
                 // cchMax jest signed INT; wartość ujemna oznacza niepoprawne
                 // wywołanie, a nie ogromny bufor po rzutowaniu na usize.
                 let cap = a[2] as u32 as i32;
-                self.host.log(&format!(
-                    "[trace] lstrcpynW dst={:#x} src={:#x} cchMax={} (raw={:#x})",
-                    a[0], a[1], cap, a[2]
-                ));
                 if a[0] == 0 || a[1] == 0 || cap <= 0 {
                     0
                 } else {
@@ -2991,14 +3089,36 @@ impl<'a> Machine<'a> {
             // ---- pliki ----
             "CreateFileW" => self.create_file(a),
             "ReadFile" => {
-                let mut buf = vec![0; (a[2] as u32 as usize).min(64 << 20)];
-                let n = match self.handles.get_mut(&a[0]) {
-                    Some(Handle::File(f)) => f.read(&mut buf),
-                    _ => Ok(0),
+                let want = (a[2] as u32 as usize).min(64 << 20);
+                if want == 0 {
+                    if a[3] != 0 { self.mem.w32(a[3], 0); }
+                    return Ok(1);
+                }
+                let direct_res = match self.mem.bytes_mut(a[1], want) {
+                    Some(dst) => match self.handles.get_mut(&a[0]) {
+                        Some(Handle::File(f)) => Some(f.read(dst)),
+                        _ => Some(Ok(0)),
+                    },
+                    None => None,
+                };
+                let n = match direct_res {
+                    Some(r) => r,
+                    None => {
+                        self.io_buf.resize(want.min(1 << 20), 0);
+                        let r = match self.handles.get_mut(&a[0]) {
+                            Some(Handle::File(f)) => f.read(&mut self.io_buf),
+                            _ => Ok(0),
+                        };
+                        if let Ok(read_n) = r {
+                            self.mem.write_bytes(a[1], &self.io_buf[..read_n]);
+                            Ok(read_n)
+                        } else {
+                            r
+                        }
+                    }
                 };
                 match n {
                     Ok(n) => {
-                        self.mem.write_bytes(a[1], &buf[..n]);
                         if a[3] != 0 { self.mem.w32(a[3], n as u32); }
                         1
                     }
@@ -3007,12 +3127,21 @@ impl<'a> Machine<'a> {
             }
             "WriteFile" | "WriteConsoleW" => {
                 let len = a[2] as u32 as usize;
-                let data = if name == "WriteFile" {
-                    self.mem.bytes(a[1], len).to_vec()
+                let ok = if name == "WriteFile" {
+                    let data = self.mem.bytes(a[1], len);
+                    match self.handles.get_mut(&a[0]) {
+                        Some(Handle::File(f)) => f.write_all(data).is_ok(),
+                        Some(Handle::Std) => {
+                            let s = String::from_utf8_lossy(data).into_owned();
+                            self.host.log(&s);
+                            true
+                        }
+                        _ => false,
+                    }
                 } else {
-                    String::from_utf16_lossy(&self.wide_arg(a[1], len as i32)).into_bytes()
+                    let data = String::from_utf16_lossy(&self.wide_arg(a[1], len as i32)).into_bytes();
+                    self.write_handle(a[0], &data)
                 };
-                let ok = self.write_handle(a[0], &data);
                 if a[3] != 0 { self.mem.w32(a[3], if ok { len as u32 } else { 0 }); }
                 ok as u64
             }
@@ -3717,7 +3846,13 @@ impl<'a> Machine<'a> {
             }
             "MoveWindow" => {
                 if let Some(w) = self.user.windows.get_mut(&a[0]) {
-                    w.x = a[1] as i32; w.y = a[2] as i32; w.w = a[3] as i32; w.h = a[4] as i32;
+                    let (mut nw, mut nh) = (a[3] as i32, a[4] as i32);
+                    if w.is_dialog && w.parent == 0 {
+                        // Dialogi przechowują wymiary w DLU (~1 DLU = 2 px jak w MapDialogRect).
+                        nw = ((nw + 1) / 2).clamp(80, 1200);
+                        nh = ((nh + 1) / 2).clamp(40, 900);
+                    }
+                    w.x = a[1] as i32; w.y = a[2] as i32; w.w = nw; w.h = nh;
                     w.needs_paint = true;
                 }
                 let sz = ((a[4] as u32 as u64) << 16) | (a[3] as u32 as u64 & 0xffff);
@@ -3844,8 +3979,8 @@ impl<'a> Machine<'a> {
             // ---- USER32: zasoby, menu, timery, schowek ----
             "LoadStringW" => {
                 let id = a[1] as u32;
-                let res = self.resources_for(a[0]);
-                let s = pe::load_string(&mut self.mem, res, id).unwrap_or_default();
+                let (mod_base, res) = self.module_res_for(a[0]);
+                let s = pe::load_string_at(&mut self.mem, mod_base, res, id).unwrap_or_default();
                 if a[3] as u32 == 0 {
                     let p = self.new_wstr(&s);
                     self.wptr(a[2], p);
@@ -3856,15 +3991,15 @@ impl<'a> Machine<'a> {
             }
             "LoadStringA" => {
                 let id = a[1] as u32;
-                let res = self.resources_for(a[0]);
-                let s = pe::load_string(&mut self.mem, res, id).unwrap_or_default();
+                let (mod_base, res) = self.module_res_for(a[0]);
+                let s = pe::load_string_at(&mut self.mem, mod_base, res, id).unwrap_or_default();
                 self.put_cstr(a[2], &s, a[3] as u32 as usize) as u64
             }
             "LoadMenuW" | "LoadMenuA" => {
                 let (id, _) = if name.ends_with('W') { self.str_or_int_res(a[1]) } else { self.str_or_int_res_a(a[1]) };
                 if let Some(id) = id {
-                    let res = self.resources_for(a[0]);
-                    if let Some(items) = pe::load_menu(&mut self.mem, res, id) {
+                    let (mod_base, res) = self.module_res_for(a[0]);
+                    if let Some(items) = pe::load_menu_at(&mut self.mem, mod_base, res, id) {
                         self.host.log(&format!("[menu] id={id} pozycje={}", items.len()));
                         return Ok(self.user.add_menu(items));
                     }
@@ -4066,7 +4201,8 @@ impl<'a> Machine<'a> {
                 if a[2] == 0 {
                     let (id, _) = self.str_or_int_res(a[1]);
                     if let Some(id) = id {
-                        if let Some(bmp) = pe::load_bitmap(&mut self.mem, self.img.resources, id) {
+                        let (mod_base, res) = self.module_res_for(a[0]);
+                        if let Some(bmp) = pe::load_bitmap_at(&mut self.mem, mod_base, res, id) {
                             self.gdi.add_bitmap_data(bmp)
                         } else { 0 }
                     } else { 0 }
@@ -4075,7 +4211,8 @@ impl<'a> Machine<'a> {
             "LoadBitmapW" => {
                 let (id, _) = self.str_or_int_res(a[1]);
                 if let Some(id) = id {
-                    if let Some(bmp) = pe::load_bitmap(&mut self.mem, self.img.resources, id) {
+                    let (mod_base, res) = self.module_res_for(a[0]);
+                    if let Some(bmp) = pe::load_bitmap_at(&mut self.mem, mod_base, res, id) {
                         return Ok(self.gdi.add_bitmap_data(bmp));
                     }
                 }
@@ -4138,6 +4275,23 @@ impl<'a> Machine<'a> {
                 }
                 1
             }
+            "GetSystemMetrics" => match a[0] as i32 {
+                0 | 16 | 61 | 78 => 1024, // SM_CXSCREEN / SM_CXFULLSCREEN / SM_CXVIRTUALSCREEN
+                1 | 17 | 62 | 79 => 768,  // SM_CYSCREEN / SM_CYFULLSCREEN / SM_CYVIRTUALSCREEN
+                2 | 20 => 17,             // SM_CXVSCROLL / SM_CYVSCROLL
+                3 | 21 => 17,             // SM_CYHSCROLL / SM_CXHSCROLL
+                4 | 51 => 24,             // SM_CYCAPTION / SM_CYSMCAPTION
+                5 | 6 | 45 | 46 => 1,     // SM_CXBORDER / SM_CYBORDER / EDGE
+                7 | 8 => 3,               // SM_CXFIXEDFRAME / SM_CYFIXEDFRAME
+                11 => 32,                 // SM_CXICON
+                12 => 32,                 // SM_CYICON
+                15 => 20,                 // SM_CYMENU
+                32 | 33 => 4,             // SM_CXSIZEFRAME / SM_CYSIZEFRAME
+                49 => 16,                 // SM_CXSMICON
+                50 => 16,                 // SM_CYSMICON
+                80 => 1,                  // SM_CMONITORS
+                _ => 0,
+            },
             "GetSysColor" => gdi32::get_sys_color(a[0] as u32) as u64,
             "GetSysColorBrush" => a[0] + 1,
             "FillRect" => {
@@ -4776,6 +4930,12 @@ impl<'a> Machine<'a> {
                     "TEMP" | "TMP" => Some("C:\\Temp".to_string()),
                     "WINDIR" | "SYSTEMROOT" => Some("C:\\Windows".to_string()),
                     "PROGRAMFILES" => Some("C:\\Program Files".to_string()),
+                    "PROGRAMFILES(X86)" => Some("C:\\Program Files (x86)".to_string()),
+                    "PROCESSOR_ARCHITECTURE" => Some(match self.preferred_arch.unwrap_or(self.img.arch) {
+                        Arch::Arm64 => "ARM64",
+                        Arch::X64 => "AMD64",
+                        Arch::X86 => "x86",
+                    }.to_string()),
                     "PATH" => Some("C:\\Windows\\System32;C:\\Windows".to_string()),
                     _ => None,
                 };
@@ -5049,14 +5209,20 @@ impl<'a> Machine<'a> {
                 1
             }
             "IsWow64Process" => {
-                if a[1] != 0 { self.mem.w32(a[1], if self.img.arch.is_64() { 0 } else { 1 }); }
+                let eff = self.preferred_arch.unwrap_or(self.img.arch);
+                if a[1] != 0 { self.mem.w32(a[1], if eff.is_64() { 0 } else { 1 }); }
                 1
             }
             "SetDllDirectoryW" | "SetDllDirectoryA" | "SetDefaultDllDirectories" | "AddDllDirectory" => 1,
             "GetNativeSystemInfo" => {
                 if a[0] != 0 {
                     self.mem.fill(a[0], 48, 0);
-                    self.mem.w16(a[0], if self.img.arch.is_64() { 9 } else { 0 });
+                    let arch_id = match self.preferred_arch.unwrap_or(self.img.arch) {
+                        Arch::Arm64 => 12,
+                        Arch::X64 => 9,
+                        Arch::X86 => 0,
+                    };
+                    self.mem.w16(a[0], arch_id);
                     self.mem.w32(a[0] + 4, 4096);
                     self.mem.w32(a[0] + 20, 4);
                 }
@@ -5211,7 +5377,15 @@ impl<'a> Machine<'a> {
                 let cy = a[5] as i32;
                 if let Some(w) = self.user.windows.get_mut(&a[0]) {
                     if flags & 0x0002 == 0 { w.x = x; w.y = y; }
-                    if flags & 0x0001 == 0 { w.w = cx; w.h = cy; }
+                    if flags & 0x0001 == 0 && cx > 0 && cy > 0 {
+                        if w.is_dialog && w.parent == 0 {
+                            w.w = ((cx + 1) / 2).clamp(80, 1200);
+                            w.h = ((cy + 1) / 2).clamp(40, 900);
+                        } else {
+                            w.w = cx;
+                            w.h = cy;
+                        }
+                    }
                     if flags & 0x0040 != 0 { w.visible = true; }
                     if flags & 0x0080 != 0 { w.visible = false; }
                 }
@@ -5319,7 +5493,7 @@ impl<'a> Machine<'a> {
             "SetWindowTextA" => {
                 let s = self.cstr(a[1]);
                 if let Some(w) = self.user.windows.get_mut(&a[0]) { w.title = s; }
-                self.refresh();
+                self.refresh_throttled();
                 1
             }
             "GetWindowTextA" => {
@@ -5331,7 +5505,7 @@ impl<'a> Machine<'a> {
                 let s = self.cstr(a[2]);
                 if let Some(ch) = self.user.find_child_by_id(a[0], a[1] as u32) {
                     if let Some(w) = self.user.windows.get_mut(&ch) { w.title = s; }
-                    self.refresh();
+                    self.refresh_throttled();
                     1
                 } else { 0 }
             }
@@ -5685,7 +5859,7 @@ fn is_known_api(name: &str) -> bool {
         | "LoadImageW" | "LoadBitmapW" | "SetTimer" | "KillTimer" | "OpenClipboard"
         | "CloseClipboard" | "EmptyClipboard" | "SetClipboardData" | "GetClipboardData" | "RegisterClipboardFormatW"
         | "ExitWindowsEx" | "GetDC" | "ReleaseDC" | "BeginPaint" | "EndPaint"
-        | "GetSysColor" | "GetSysColorBrush" | "FillRect" | "FrameRect" | "InvertRect"
+        | "GetSystemMetrics" | "GetSysColor" | "GetSysColorBrush" | "FillRect" | "FrameRect" | "InvertRect"
         | "DrawEdge" | "DrawTextW" | "GetStockObject" | "CreateSolidBrush" | "CreatePen"
         | "CreateFontW" | "CreateFontIndirectW" | "CreateRectRgn" | "CreateCompatibleDC" | "DeleteDC"
         | "SelectObject" | "DeleteObject" | "SaveDC" | "RestoreDC" | "CreateCompatibleBitmap"

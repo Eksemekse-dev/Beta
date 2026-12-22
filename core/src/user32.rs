@@ -469,8 +469,8 @@ impl UserState {
         Some(Dialog {
             title: top.title.clone(),
             style: top.style,
-            w: top.w.max(1),
-            h: top.h.max(1),
+            w: if top.is_dialog { top.w.clamp(80, 1200) } else { top.w.max(1) },
+            h: if top.is_dialog { top.h.clamp(40, 900) } else { top.h.max(1) },
             is_pixels: !top.is_dialog,
             has_gdi,
             gdi_w,

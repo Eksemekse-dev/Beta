@@ -240,13 +240,37 @@ pub unsafe extern "C" fn winlite_run_args(
     use_jit: i32,
     cb: *const Callbacks,
 ) -> i32 {
+    winlite_run_with_arch(exe, drive, args, std::ptr::null(), use_jit, cb)
+}
+
+/// Uruchamia program z argumentami i wybraną przez użytkownika architekturą środowiska.
+///
+/// # Safety
+/// Wskaźniki muszą być ważnymi napisami C, a `cb` musi żyć przez całe wywołanie.
+#[no_mangle]
+pub unsafe extern "C" fn winlite_run_with_arch(
+    exe: *const c_char,
+    drive: *const c_char,
+    args: *const c_char,
+    arch: *const c_char,
+    use_jit: i32,
+    cb: *const Callbacks,
+) -> i32 {
     if let Ok(mut fb) = FRAMEBUFFER.lock() {
         fb.0 = 0; fb.1 = 0; fb.2.clear();
     }
     let path = |p: *const c_char| PathBuf::from(CStr::from_ptr(p).to_string_lossy().into_owned());
     let args_s = if args.is_null() { String::new() } else { CStr::from_ptr(args).to_string_lossy().into_owned() };
+    let arch_s = if arch.is_null() {
+        None
+    } else {
+        let v = CStr::from_ptr(arch).to_string_lossy().into_owned();
+        if v.is_empty() { None } else { Some(v) }
+    };
     let (exe, drive, cb) = (path(exe), path(drive), &*cb);
-    let result = std::panic::catch_unwind(|| crate::run(exe, drive, &args_s, use_jit != 0, &mut CHost(cb)));
+    let result = std::panic::catch_unwind(|| {
+        crate::run_with_arch(exe, drive, &args_s, arch_s.as_deref(), use_jit != 0, &mut CHost(cb))
+    });
     match result {
         Ok(Ok(code)) => code as i32,
         Ok(Err(e)) => {

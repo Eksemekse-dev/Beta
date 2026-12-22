@@ -42,7 +42,20 @@ pub trait Host {
 /// Uruchamia `exe` z dyskiem `C:` w katalogu `drive`.
 /// `use_jit` włącza JIT, o ile system na to pozwala; inaczej działa interpreter.
 pub fn run(exe: PathBuf, drive: PathBuf, args: &str, use_jit: bool, host: &mut dyn Host) -> Result<u32, String> {
-    let mut m = win::Machine::new(exe, drive, args, host)?;
+    run_with_arch(exe, drive, args, None, use_jit, host)
+}
+
+/// Uruchamia `exe` z wybraną architekturą docelową środowiska (`"x86"`, `"x64"`, `"arm64"`).
+/// Wybór użytkownika jest bezwzględny — środowisko go respektuje bez odrzucania pliku.
+pub fn run_with_arch(
+    exe: PathBuf,
+    drive: PathBuf,
+    args: &str,
+    preferred_arch: Option<&str>,
+    use_jit: bool,
+    host: &mut dyn Host,
+) -> Result<u32, String> {
+    let mut m = win::Machine::new_with_arch(exe, drive, args, preferred_arch, host)?;
     let jit = use_jit && m.enable_jit();
     m.log_mode(jit);
     m.run()

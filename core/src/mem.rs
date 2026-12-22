@@ -116,6 +116,11 @@ impl Mem {
         }
     }
 
+    pub fn bytes_mut(&mut self, addr: u64, len: usize) -> Option<&mut [u8]> {
+        let o = self.off(addr, len)?;
+        Some(&mut self.data[o..o + len])
+    }
+
     pub fn write_bytes(&mut self, addr: u64, b: &[u8]) {
         if let Some(o) = self.off(addr, b.len()) {
             self.data[o..o + b.len()].copy_from_slice(b);
@@ -135,24 +140,33 @@ impl Mem {
     }
 
     /// Odczyt `n` bajtów (1..=16) jako liczby little-endian.
-    #[inline]
+    #[inline(always)]
     pub fn read(&mut self, addr: u64, n: usize) -> u128 {
-        let mut b = [0u8; 16];
-        if addr >= KUSER_SHARED_DATA && addr + n as u64 <= KUSER_SHARED_DATA + 4096 {
-            let o = (addr - KUSER_SHARED_DATA) as usize;
-            b[..n].copy_from_slice(&self.kuser[o..o + n]);
+        let o = addr.wrapping_sub(self.base);
+        if addr >= self.base && n <= SIZE && o <= (SIZE - n) as u64 {
+            let oi = o as usize;
+            let mut b = [0u8; 16];
+            b[..n].copy_from_slice(&self.data[oi..oi + n]);
             return u128::from_le_bytes(b);
         }
-        if let Some(o) = self.off(addr, n) {
-            b[..n].copy_from_slice(&self.data[o..o + n]);
+        if addr >= KUSER_SHARED_DATA && addr.saturating_add(n as u64) <= KUSER_SHARED_DATA + 4096 {
+            let ko = (addr - KUSER_SHARED_DATA) as usize;
+            let mut b = [0u8; 16];
+            b[..n].copy_from_slice(&self.kuser[ko..ko + n]);
+            return u128::from_le_bytes(b);
         }
-        u128::from_le_bytes(b)
+        self.fault.get_or_insert(addr);
+        0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn write(&mut self, addr: u64, n: usize, v: u128) {
-        if let Some(o) = self.off(addr, n) {
-            self.data[o..o + n].copy_from_slice(&v.to_le_bytes()[..n]);
+        let o = addr.wrapping_sub(self.base);
+        if addr >= self.base && n <= SIZE && o <= (SIZE - n) as u64 {
+            let oi = o as usize;
+            self.data[oi..oi + n].copy_from_slice(&v.to_le_bytes()[..n]);
+        } else {
+            self.fault.get_or_insert(addr);
         }
     }
 

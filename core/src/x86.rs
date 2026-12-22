@@ -866,6 +866,33 @@ impl X86Cpu {
                 let ab = self.addr_bits(p);
                 let amask = width_mask(ab);
                 let cnt = if p.rep != 0 { self.r[RCX] & amask } else { 1 };
+                // Szybka ścieżka dla REP MOVSB/D/Q i REP STOSB/zerowanie (ogromne przyspieszenie instalatorów)
+                if p.rep != 0 && !self.df && cnt > 0 {
+                    let si = self.r[RSI] & amask;
+                    let di = self.r[RDI] & amask;
+                    if let Some(total) = cnt.checked_mul(sz).and_then(|v| usize::try_from(v).ok()) {
+                        if matches!(op, 0xa4 | 0xa5) && mem.is_valid_range(si, total) && mem.is_valid_range(di, total) {
+                            mem.copy(di, si, total);
+                            self.r[RSI] = (self.r[RSI].wrapping_add(total as u64)) & amask;
+                            self.r[RDI] = (self.r[RDI].wrapping_add(total as u64)) & amask;
+                            self.r[RCX] &= !amask;
+                            return Ok(());
+                        }
+                        if op == 0xaa && mem.is_valid_range(di, total) {
+                            let b = self.r[RAX] as u8;
+                            mem.fill(di, total, b);
+                            self.r[RDI] = (self.r[RDI].wrapping_add(total as u64)) & amask;
+                            self.r[RCX] &= !amask;
+                            return Ok(());
+                        }
+                        if op == 0xab && (self.r[RAX] & width_mask((sz * 8) as u32)) == 0 && mem.is_valid_range(di, total) {
+                            mem.fill(di, total, 0);
+                            self.r[RDI] = (self.r[RDI].wrapping_add(total as u64)) & amask;
+                            self.r[RCX] &= !amask;
+                            return Ok(());
+                        }
+                    }
+                }
                 let mut left = cnt;
                 while left > 0 {
                     let si = self.r[RSI] & amask;

@@ -163,6 +163,12 @@ final class Session: ObservableObject {
     private let lock = NSLock()
     private var waiting = false
 
+    private let logQueue = DispatchQueue(label: "dev.eksemekse.winlite.log", qos: .utility)
+    private var logHandle: FileHandle?
+    private let uiLogLock = NSLock()
+    private var pendingLogLines: [String] = []
+    private var uiFlushScheduled = false
+
     private let eventReady = DispatchSemaphore(value: 0)
     private let boxReady = DispatchSemaphore(value: 0)
     private var pendingEvent = "quit"
@@ -182,14 +188,19 @@ final class Session: ObservableObject {
         installed7Zip = Session.findInstalled7Zip()
     }
 
-    func start(_ exe: URL, args: String = "") {
+    func start(_ exe: URL, args: String = "", arch: String = "") {
         guard !running else { return }
         running = true
+        uiLogLock.lock()
+        pendingLogLines.removeAll(keepingCapacity: true)
+        uiFlushScheduled = false
+        uiLogLock.unlock()
         lines = []
         dialog = nil
         gdiImage = nil
         log("--- Uruchomienie: \(exe.lastPathComponent) ---")
         let jit: Int32 = useJit ? 1 : 0
+        let archVal = arch
         let thread = Thread { [self] in
             var callbacks = WinliteCallbacks(
                 ctx: Unmanaged.passUnretained(self).toOpaque(),
@@ -200,9 +211,15 @@ final class Session: ObservableObject {
                     Session.from(ctx).ask(String(cString: caption!), String(cString: text!), flags)
                 })
             let code = args.withCString { cArgs in
-                winlite_run_args(exe.path, Session.drive.path, cArgs, jit, &callbacks)
+                if archVal.isEmpty {
+                    return winlite_run_args(exe.path, Session.drive.path, cArgs, jit, &callbacks)
+                }
+                return archVal.withCString { cArch in
+                    winlite_run_with_arch(exe.path, Session.drive.path, cArgs, cArch, jit, &callbacks)
+                }
             }
             log("kod wyjścia \(code)")
+            flushLogNow()
             DispatchQueue.main.async {
                 self.running = false
                 self.dialog = nil
@@ -222,21 +239,69 @@ final class Session: ObservableObject {
         Unmanaged<Session>.fromOpaque(p!).takeUnretainedValue()
     }
 
+    private func appendFileLog(_ line: String) {
+        logQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.logHandle == nil {
+                let file = Session.documents.appendingPathComponent("winlite.log")
+                if !FileManager.default.fileExists(atPath: file.path) {
+                    FileManager.default.createFile(atPath: file.path, contents: nil)
+                }
+                if let h = try? FileHandle(forWritingTo: file) {
+                    h.seekToEndOfFile()
+                    self.logHandle = h
+                }
+            }
+            if let data = (line + "\n").data(using: .utf8) {
+                self.logHandle?.write(data)
+            }
+        }
+    }
+
+    private func flushLogNow() {
+        logQueue.sync { [weak self] in
+            try? self?.logHandle?.synchronize()
+        }
+        uiLogLock.lock()
+        let batch = pendingLogLines
+        pendingLogLines.removeAll(keepingCapacity: true)
+        uiFlushScheduled = false
+        uiLogLock.unlock()
+        if !batch.isEmpty {
+            DispatchQueue.main.async {
+                self.lines.append(contentsOf: batch)
+                if self.lines.count > 1000 {
+                    self.lines.removeFirst(self.lines.count - 1000)
+                }
+            }
+        }
+    }
+
     func log(_ line: String) {
         print(line)
-        let file = Session.documents.appendingPathComponent("winlite.log")
-        if !FileManager.default.fileExists(atPath: file.path) {
-            FileManager.default.createFile(atPath: file.path, contents: nil)
+        appendFileLog(line)
+        uiLogLock.lock()
+        pendingLogLines.append(line)
+        if pendingLogLines.count > 1000 {
+            pendingLogLines.removeFirst(pendingLogLines.count - 1000)
         }
-        if let h = try? FileHandle(forWritingTo: file) {
-            h.seekToEndOfFile()
-            h.write(Data((line + "\n").utf8))
-            h.closeFile()
-        }
-        DispatchQueue.main.async {
-            self.lines.append(line)
-            if self.lines.count > 1000 {
-                self.lines.removeFirst(self.lines.count - 1000)
+        let shouldSchedule = !uiFlushScheduled
+        if shouldSchedule { uiFlushScheduled = true }
+        uiLogLock.unlock()
+        if shouldSchedule {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self = self else { return }
+                self.uiLogLock.lock()
+                let batch = self.pendingLogLines
+                self.pendingLogLines.removeAll(keepingCapacity: true)
+                self.uiFlushScheduled = false
+                self.uiLogLock.unlock()
+                if !batch.isEmpty {
+                    self.lines.append(contentsOf: batch)
+                    if self.lines.count > 1000 {
+                        self.lines.removeFirst(self.lines.count - 1000)
+                    }
+                }
             }
         }
     }
@@ -572,22 +637,27 @@ struct DialogView: View {
     @ObservedObject var session: Session
     let dialog: Dialog
     let scale: CGFloat
+    let canvasSize: CGSize
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             ForEach(dialog.controls.indices, id: \.self) { i in
                 let c = dialog.controls[i]
                 if c.visible {
+                    let rawW = max(c.w * scale, 12)
+                    let rawH = c.kind == "combobox"
+                        ? min(max(c.h * scale, 22), max(28, 16 * scale))
+                        : max(c.h * scale, 12)
                     control(i, c)
-                        .font(.system(size: 7 * scale))
+                        .font(.system(size: max(min(7.5 * scale, 15), 10)))
                         .disabled(!c.enabled)
                         .opacity(c.enabled ? 1 : 0.45)
-                        .frame(width: c.w * scale, height: c.h * scale, alignment: .leading)
-                        .offset(x: c.x * scale, y: c.y * scale)
+                        .frame(width: rawW, height: rawH, alignment: .leading)
+                        .offset(x: max(c.x * scale, 0), y: max(c.y * scale, 0))
                 }
             }
         }
-        .frame(width: dialog.w * scale, height: dialog.h * scale, alignment: .topLeading)
+        .frame(width: canvasSize.width, height: canvasSize.height, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -911,9 +981,7 @@ struct LogView: View {
                 }
                 .background(Color(white: 0.97))
                 .onChange(of: session.lines.count) { _ in
-                    withAnimation(.easeOut(duration: 0.12)) {
-                        proxy.scrollTo("log_bottom", anchor: .bottom)
-                    }
+                    proxy.scrollTo("log_bottom", anchor: .bottom)
                 }
                 .onAppear {
                     proxy.scrollTo("log_bottom", anchor: .bottom)
@@ -927,6 +995,7 @@ struct LogView: View {
 struct Desktop: View {
     @ObservedObject var session: Session
     let program: URL
+    let selectedArch: String
     let exit: () -> Void
     @State private var showFiles = false
 
@@ -948,7 +1017,7 @@ struct Desktop: View {
                         if let fm = session.installed7Zip {
                             DesktopIcon(name: "7-Zip", symbol: "archivebox.fill") { session.start(fm) }
                         }
-                        DesktopIcon(name: programLabel, symbol: "shippingbox.fill") { session.start(program) }
+                        DesktopIcon(name: programLabel, symbol: "shippingbox.fill") { session.start(program, arch: selectedArch) }
                         DesktopIcon(name: "Dysk C:", symbol: "internaldrive.fill") { showFiles = true }
                         DesktopIcon(name: "Dziennik", symbol: "doc.text.fill") { session.showLog = true }
                     }
@@ -984,9 +1053,19 @@ struct Desktop: View {
                         AppWindowView(session: session, dialog: d, size: size)
                     }
                 } else {
-                    let scale = min((size.width - 16) / d.w, (size.height - 40) / d.h, 2.4)
+                    let visControls = d.controls.filter { $0.visible }
+                    let ctrlMaxW = visControls.map { $0.x + $0.w }.max() ?? 0
+                    let ctrlMaxH = visControls.map { $0.y + ($0.kind == "combobox" ? min($0.h, 20) : $0.h) }.max() ?? 0
+                    let baseW = min(max(d.w > 20 ? d.w : 220, ctrlMaxW + 8, 160), 640)
+                    let baseH = min(max(d.h > 20 ? d.h : 100, ctrlMaxH + 10, 80), 480)
+                    let maxWinW = max(size.width - 24, 240)
+                    let maxWinH = max(size.height - 96, 200)
+                    let scale = max(min(maxWinW / baseW, maxWinH / baseH, 2.1), 0.7)
+                    let canvasW = min(baseW * scale, maxWinW)
+                    let canvasH = min(baseH * scale, maxWinH)
                     DesktopWindow(title: d.title, onClose: { session.send("close") }) {
-                        DialogView(session: session, dialog: d, scale: scale)
+                        DialogView(session: session, dialog: d, scale: scale, canvasSize: CGSize(width: canvasW, height: canvasH))
+                            .padding(4)
                     }
                 }
             }
@@ -1049,6 +1128,14 @@ enum WinLiteArchitecture: String, CaseIterable, Identifiable {
     case x64 = "x64"
     case arm64 = "ARM64"
     var id: String { rawValue }
+    var cliValue: String {
+        switch self {
+        case .all: return ""
+        case .x86: return "x86"
+        case .x64: return "x64"
+        case .arm64: return "arm64"
+        }
+    }
     func matches(_ machine: UInt16?) -> Bool {
         switch self {
         case .all: return true
@@ -1065,7 +1152,8 @@ struct ContentView: View {
     @State private var selectedTab = 0
     @State private var selectedArchitecture: WinLiteArchitecture = .arm64
     @State private var programArchFilter: WinLiteArchitecture = .all
-    @State private var architectureError: String?
+    @State private var launchError: String?
+    @State private var copyingFile = false
     @State private var installedPrograms: [URL] = []
 
     private var bundled: [URL] { Bundle.main.urls(forResourcesWithExtension: "exe", subdirectory: nil) ?? [] }
@@ -1073,7 +1161,7 @@ struct ContentView: View {
     var body: some View {
         Group {
             if let exe = activeProgram {
-                Desktop(session: session, program: exe) {
+                Desktop(session: session, program: exe, selectedArch: selectedArchitecture.cliValue) {
                     activeProgram = nil
                     refreshPrograms()
                 }
@@ -1086,21 +1174,21 @@ struct ContentView: View {
             refreshPrograms()
             if Session.env("WINLITE_AUTO") == "1", let exe = bundled.first { open(exe) }
         }
-        .alert("Niezgodna architektura", isPresented: Binding(
-            get: { architectureError != nil },
-            set: { if !$0 { architectureError = nil } }
+        .alert("Błąd uruchamiania", isPresented: Binding(
+            get: { launchError != nil },
+            set: { if !$0 { launchError = nil } }
         )) {
-            Button("OK", role: .cancel) { architectureError = nil }
+            Button("OK", role: .cancel) { launchError = nil }
         } message: {
-            Text(architectureError ?? "")
+            Text(launchError ?? "")
         }
     }
 
     @State private var activeProgram: URL?
 
-    private func open(_ exe: URL) {
+    private func open(_ exe: URL, arch: String = "") {
         activeProgram = exe
-        session.start(exe)
+        session.start(exe, arch: arch)
     }
 
     private func refreshPrograms() {
@@ -1144,8 +1232,9 @@ struct ContentView: View {
     }
 
     private func peMachine(_ url: URL) -> UInt16? {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-              data.count >= 64 else { return nil }
+        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? h.close() }
+        guard let data = try? h.read(upToCount: 4096), data.count >= 64 else { return nil }
         let offset = Int(data[0x3c]) | (Int(data[0x3d]) << 8) |
                      (Int(data[0x3e]) << 16) | (Int(data[0x3f]) << 24)
         guard offset >= 0, offset + 6 <= data.count,
@@ -1184,27 +1273,46 @@ struct ContentView: View {
                 programsTab
             }
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            guard case .success(let url) = result else { return }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            let copy = Session.documents.appendingPathComponent(url.lastPathComponent)
-            if copy.path != url.path {
-                try? FileManager.default.removeItem(at: copy)
-                do {
-                    try FileManager.default.copyItem(at: url, to: copy)
-                } catch {
-                    architectureError = "Nie udało się skopiować pliku: \(error.localizedDescription)"
-                    return
+        .overlay {
+            if copyingFile {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView()
+                        Text("Kopiowanie instalatora…").font(.subheadline.bold())
+                    }
+                    .padding(20)
+                    .background(Color(.systemBackground))
+                    .cornerRadius(12)
                 }
             }
-            // Wariant x64/ARM64 opisuje wybrany pakiet. Sam instalator może być
-            // 32-bitowym stubem, więc nie odrzucamy go na podstawie nagłówka PE.
-            session.log("wybrany wariant instalacji: \(selectedArchitecture.rawValue)")
-            if let machine = peMachine(copy) {
-                session.log(String(format: "architektura pliku instalatora PE: 0x%04X", machine))
+        }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
+            guard case .success(let url) = result else { return }
+            let chosenArch = selectedArchitecture
+            let copy = Session.documents.appendingPathComponent(url.lastPathComponent)
+            copyingFile = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                if copy.path != url.path {
+                    try? FileManager.default.removeItem(at: copy)
+                    do {
+                        try FileManager.default.copyItem(at: url, to: copy)
+                    } catch {
+                        DispatchQueue.main.async {
+                            copyingFile = false
+                            launchError = "Nie udało się skopiować pliku: \(error.localizedDescription)"
+                        }
+                        return
+                    }
+                }
+                DispatchQueue.main.async {
+                    copyingFile = false
+                    // Wybrana architektura jest bezwzględna — nie sprawdzamy jej z nagłówkiem PE.
+                    open(copy, arch: chosenArch.cliValue)
+                }
             }
-            open(copy)
         }
     }
 
@@ -1218,7 +1326,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
 
-            Text("Wybierz odpowiedni pakiet x64 lub ARM64. Instalator może być 32-bitowym programem rozruchowym, dlatego wybór nie wymusza architektury procesu.")
+            Text("Wybrana architektura jest przekazywana bezpośrednio do środowiska instalatora bez sprawdzania ani odrzucania pliku.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
 
@@ -1229,18 +1337,17 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(session.running)
+            .disabled(session.running || copyingFile)
 
             ForEach(bundled, id: \.self) { exe in
                 Button {
-                    session.log("wybrany wariant instalacji: \(selectedArchitecture.rawValue)")
-                    open(exe)
+                    open(exe, arch: selectedArchitecture.cliValue)
                 } label: {
                     Label(exe.deletingPathExtension().lastPathComponent, systemImage: "shippingbox")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
-                .disabled(session.running)
+                .disabled(session.running || copyingFile)
             }
             Spacer()
         }
@@ -1279,7 +1386,7 @@ struct ContentView: View {
                                 .lineLimit(1)
                         }
                     }
-                    .disabled(session.running)
+                    .disabled(session.running || copyingFile)
                 }
                 .listStyle(.plain)
             }
